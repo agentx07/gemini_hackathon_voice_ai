@@ -16,12 +16,17 @@ type Payment = {
   kind: string;
 };
 
+type TicketLine = { product: string; qty: number; unit: string };
+
 type Card = {
   kind: string;
   product: string | null;
   qty: number | null;
   unit: string | null;
   days: number | null;
+  lines?: TicketLine[];
+  note?: string;
+  arrives?: string | null;
   money: Money | null;
   payment: Payment | null;
   order_code: string | null;
@@ -42,23 +47,20 @@ type Turn = {
 };
 
 const SHOPS = [
-  {
-    code: "anna-nagar",
-    label: "Anna Nagar",
-    address: "Anna Nagar, Chennai",
-    gstin: "33AAAAA0000A1Z1",
-    term: "14 day credit",
-    detail: "Limit Rs 20,000. Already owes Rs 19,500, so a normal rice order is refused.",
-  },
-  {
-    code: "t-nagar",
-    label: "T Nagar",
-    address: "T Nagar, Chennai",
-    gstin: "33BBBBB0000B1Z2",
-    term: "Cash on delivery",
-    detail: "2% off the goods. Limit Rs 5,000. Nothing outstanding. This is the happy path.",
-  },
+  { code: "anna-nagar", label: "Anna Nagar" },
+  { code: "t-nagar", label: "T Nagar" },
+  { code: "kilpauk", label: "Kilpauk" },
 ];
+
+const CODES: Record<string, string> = {
+  "anna-nagar": "anna-nagar",
+  annanagar: "anna-nagar",
+  "anna nagar": "anna-nagar",
+  "t-nagar": "t-nagar",
+  tnagar: "t-nagar",
+  "t nagar": "t-nagar",
+  kilpauk: "kilpauk",
+};
 
 const TERMS: Record<string, string> = {
   COD: "Cash on delivery",
@@ -69,17 +71,99 @@ const TERMS: Record<string, string> = {
   ADVANCE: "Pay before dispatch",
 };
 
-const PHASE: Record<string, string> = {
-  collecting: "Say the refill",
-  awaiting_summary_yes: "Waiting for a clear yes",
-  quoted: "Price is ready. Say yes to place it",
-  quoted_amendment: "New price is ready. Say yes to update",
-  awaiting_amend_yes: "Confirm the change. The term stays",
-  placed: "Order placed",
-  needs_manager: "Waiting for the desk",
-  closed: "Closed",
-  locked: "Sign in",
+const UI: Record<string, { hold: string; listening: string; busy: string; heard: string; arrives: string; thanks: string; total: string; goods: string; delivery: string; gst: string; note: string; notPlaced: string; owes: string; sameOrder: string; waitYes: string; sayYes: string; phases: Record<string, string> }> = {
+  en: {
+    hold: "Hold to talk",
+    listening: "Listening",
+    busy: "One moment",
+    heard: "Heard",
+    arrives: "Arrives",
+    thanks: "Okay, thank you",
+    total: "Total",
+    goods: "Goods",
+    delivery: "Delivery",
+    gst: "GST",
+    note: "Note",
+    notPlaced: "Not placed",
+    owes: "Owes",
+    sameOrder: "Same order. Difference",
+    waitYes: "Nothing is checked until you say yes.",
+    sayYes: "Say yes once more and the order is written.",
+    phases: {
+      collecting: "Say the refill",
+      awaiting_summary_yes: "Waiting for a clear yes",
+      quoted: "Price is ready. Say yes to place it",
+      quoted_amendment: "New price is ready. Say yes to update",
+      awaiting_amend_yes: "Confirm the change",
+      placed: "Order placed",
+      needs_manager: "Waiting for the desk",
+      closed: "Closed",
+      locked: "Sign in",
+    },
+  },
+  hi: {
+    hold: "बटन दबाएँ",
+    listening: "सुन रहा हूँ",
+    busy: "एक सेकंड",
+    heard: "सुना",
+    arrives: "आएगा",
+    thanks: "ठीक है, शुक्रिया",
+    total: "कुल",
+    goods: "सामान",
+    delivery: "डिलीवरी",
+    gst: "GST",
+    note: "नोट",
+    notPlaced: "Nahi laga",
+    owes: "Baaki",
+    sameOrder: "Wahi order. Farq",
+    waitYes: "Haan se pehle kuch check nahi hoga.",
+    sayYes: "Ek baar haan boliye, order likh denge.",
+    phases: {
+      collecting: "ऑर्डर बोलिए",
+      awaiting_summary_yes: "हाँ बोलिए",
+      quoted: "कीमत तैयार है. हाँ बोलिए",
+      quoted_amendment: "नई कीमत तैयार है",
+      awaiting_amend_yes: "बदलाव पक्का कीजिए",
+      placed: "ऑर्डर लग गया",
+      needs_manager: "डेस्क का इंतज़ार",
+      closed: "Band",
+      locked: "Sign in",
+    },
+  },
+  ta: {
+    hold: "பட்டனைப் பிடியுங்கள்",
+    listening: "கேட்கிறேன்",
+    busy: "ஒரு நிமிடம்",
+    heard: "கேட்டது",
+    arrives: "வரும்",
+    thanks: "சரி, நன்றி",
+    total: "மொத்தம்",
+    goods: "பொருள்",
+    delivery: "டெலிவரி",
+    gst: "GST",
+    note: "குறிப்பு",
+    notPlaced: "Confirm aagala",
+    owes: "Baaki",
+    sameOrder: "Adhe order. Vidhyasam",
+    waitYes: "Sari nu solla varaikkum onnum check aagathu.",
+    sayYes: "Innoru thadava sari nu sollunga.",
+    phases: {
+      collecting: "ஆர்டர் சொல்லுங்கள்",
+      awaiting_summary_yes: "சரி என்று சொல்லுங்கள்",
+      quoted: "விலை தயார். சரி என்று சொல்லுங்கள்",
+      quoted_amendment: "புதிய விலை தயார்",
+      awaiting_amend_yes: "மாற்றத்தை உறுதி செய்யுங்கள்",
+      placed: "ஆர்டர் ஆச்சு",
+      needs_manager: "டெஸ்க் பதிலுக்காக",
+      closed: "Mudinjuchu",
+      locked: "Sign in",
+    },
+  },
 };
+
+function copyFor(language: string) {
+  return UI[language] ?? UI.en;
+}
 
 const rupee = new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", minimumFractionDigits: 2 });
 
@@ -112,9 +196,14 @@ export function ShopScreen() {
   const [busy, setBusy] = useState(false);
   const [listening, setListening] = useState(false);
   const [notice, setNotice] = useState("");
+  const [language, setLanguage] = useState("en");
+  const [code, setCode] = useState("");
   const recorder = useRef<MediaRecorder | null>(null);
   const chunks = useRef<Blob[]>([]);
   const started = useRef(0);
+  const audioCtx = useRef<AudioContext | null>(null);
+  const talking = useRef<AudioBufferSourceNode | null>(null);
+  const talkAbort = useRef<AbortController | null>(null);
 
   useEffect(() => {
     const saved = localStorage.getItem("refill_token");
@@ -137,14 +226,6 @@ export function ShopScreen() {
   }, []);
 
   useEffect(() => {
-    if (!window.speechSynthesis) return;
-    window.speechSynthesis.getVoices();
-    const load = () => window.speechSynthesis.getVoices();
-    window.speechSynthesis.addEventListener("voiceschanged", load);
-    return () => window.speechSynthesis.removeEventListener("voiceschanged", load);
-  }, []);
-
-  useEffect(() => {
     if (!token || phase !== "needs_manager") return;
     const timer = window.setInterval(() => {
       fetch(`/v1/sessions/current?token=${token}`)
@@ -159,20 +240,57 @@ export function ShopScreen() {
     return () => window.clearInterval(timer);
   }, [token, phase]);
 
-  function speak(body: Turn) {
-    if (!body.reply_text || !window.speechSynthesis) return;
-    const lang = body.language === "ta" ? "ta-IN" : body.language === "hi" ? "hi-IN" : "en-IN";
-    const utterance = new SpeechSynthesisUtterance(body.reply_text);
-    utterance.lang = lang;
-    utterance.rate = 0.92;
-    const voices = window.speechSynthesis.getVoices();
-    const wanted = lang.toLowerCase();
-    const voice =
-      voices.find((item) => item.lang.toLowerCase().replace("_", "-") === wanted) ??
-      voices.find((item) => item.lang.toLowerCase().replace("_", "-").startsWith(wanted.slice(0, 2)));
-    if (voice) utterance.voice = voice;
-    window.speechSynthesis.cancel();
-    window.speechSynthesis.speak(utterance);
+  function unlockAudio() {
+    const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!Ctx) return;
+    if (!audioCtx.current) audioCtx.current = new Ctx();
+    if (audioCtx.current.state === "suspended") void audioCtx.current.resume();
+  }
+
+  function stopTalking() {
+    talkAbort.current?.abort();
+    talkAbort.current = null;
+    const node = talking.current;
+    talking.current = null;
+    try {
+      node?.stop();
+    } catch {
+      /* the clip had already finished */
+    }
+    window.speechSynthesis?.cancel();
+  }
+
+  async function speak(body: Turn) {
+    if (!body.reply_text || !token) return;
+    stopTalking();
+    unlockAudio();
+    const ctx = audioCtx.current;
+    if (!ctx) return;
+    const controller = new AbortController();
+    talkAbort.current = controller;
+    try {
+      const response = await fetch("/v1/speak", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token, text: body.reply_text, language: body.language || "en" }),
+        signal: controller.signal,
+      });
+      if (!response.ok || controller.signal.aborted) return;
+      const bytes = await response.arrayBuffer();
+      if (controller.signal.aborted) return;
+      const buffer = await ctx.decodeAudioData(bytes.slice(0));
+      if (controller.signal.aborted) return;
+      const node = ctx.createBufferSource();
+      node.buffer = buffer;
+      node.connect(ctx.destination);
+      talking.current = node;
+      node.onended = () => {
+        if (talking.current === node) talking.current = null;
+      };
+      node.start();
+    } catch {
+      /* a new clip cancelled this one, or the voice service was down */
+    }
   }
 
   function lock(message: string) {
@@ -184,16 +302,18 @@ export function ShopScreen() {
     setCard(null);
     setHeard("");
     setPhase("locked");
+    setLanguage("en");
     setReply(message);
   }
 
   function applyTurn(body: Turn) {
-    setReply(body.reply_text);
+    if (body.reply_text) setReply(body.reply_text);
+    if (body.language) setLanguage(body.language);
     setHeard(body.transcript ?? "");
     setPhase(body.phase);
     if (body.card) setCard(body.card);
     setNotice("");
-    speak(body);
+    if (body.reply_text) speak(body);
   }
 
   async function choose(code: string) {
@@ -216,13 +336,41 @@ export function ShopScreen() {
     setCard(null);
     setHeard("");
     setReady(true);
-    const name = shopBy(code)?.label;
-    setReply(`${name} is signed in. Hold the button and say the refill.`);
+    setReply("Hold the button and say the whole order. Rice, dal, oil, whatever you need.");
+  }
+
+  function signIn() {
+    unlockAudio();
+    const match = CODES[code.trim().toLowerCase()];
+    if (!match) {
+      setNotice("That shop code is not on this till.");
+      return;
+    }
+    void choose(match);
   }
 
   function signOut() {
-    window.speechSynthesis?.cancel();
-    lock("This till is signed out. Choose the shop again.");
+    stopTalking();
+    lock("This till is logged out. Choose the shop again.");
+  }
+
+  async function startAnother() {
+    if (!token) return;
+    stopTalking();
+    const response = await fetch("/v1/sessions/new-order", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token }),
+    });
+    if (response.status === 401) {
+      lock("The till slept for 30 minutes. Sign in again.");
+      return;
+    }
+    if (!response.ok) return;
+    setCard(null);
+    setHeard("");
+    setPhase("collecting");
+    setReply(language === "hi" ? "नया ऑर्डर बोलिए." : language === "ta" ? "புதிய ஆர்டர் சொல்லுங்கள்." : "Say the next order.");
   }
 
   async function sendAudio(blob: Blob) {
@@ -246,12 +394,13 @@ export function ShopScreen() {
   }
 
   function mimeType() {
-    const types = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"];
+    const types = ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus", "audio/mp4"];
     return types.find((item) => MediaRecorder.isTypeSupported(item)) ?? "";
   }
 
   async function pointerDown(event: PointerEvent<HTMLButtonElement>) {
     event.preventDefault();
+    unlockAudio();
     if (!token || busy || listening) return;
     let stream: MediaStream;
     try {
@@ -278,7 +427,7 @@ export function ShopScreen() {
       }
       void sendAudio(blob);
     };
-    window.speechSynthesis?.cancel();
+    stopTalking();
     started.current = performance.now();
     rec.start();
     recorder.current = rec;
@@ -296,6 +445,7 @@ export function ShopScreen() {
   }
 
   async function sendText() {
+    unlockAudio();
     if (!token || busy || !text.trim()) return;
     setBusy(true);
     const response = await fetch("/v1/turns", {
@@ -316,152 +466,177 @@ export function ShopScreen() {
 
   if (!ready) {
     return (
-      <main className="gate">
-        <header className="gate-head">
-          <p className="eyebrow">Warehouse refill</p>
-          <h1>Sign in this till</h1>
-          <p>One tap for the shop. This device remembers it for 30 minutes. There is no password.</p>
-        </header>
-        {token && current && (
-          <button className="continue" type="button" onClick={() => setReady(true)}>
-            <strong>Continue as {current.label}</strong>
-            <span>Already signed in on this till</span>
-          </button>
-        )}
-        <div className="shop-list">
-          {SHOPS.map((item) => (
-            <button key={item.code} className="shop-card" type="button" onClick={() => choose(item.code)}>
-              <span className="chip">{item.term}</span>
-              <strong>{item.label}</strong>
-              <span>{item.address}</span>
-              <span className="gstin">GSTIN {item.gstin}</span>
-              <em>{item.detail}</em>
+      <main className="phone splash-page">
+        <section className="splash">
+          <span className="logo">R</span>
+          <h1>Say the order. The warehouse sends it.</h1>
+          <p>Shop code first. Then hold the button and talk.</p>
+          {token && current && (
+            <button className="continue" type="button" onClick={() => setReady(true)}>
+              <strong>Continue</strong>
+              <span>This till is already signed in</span>
             </button>
-          ))}
-        </div>
-        {notice && <p className="notice">{notice}</p>}
-        <footer className="gate-links">
-          <a href="/erp">Books</a>
-          <a href="/manager">Desk</a>
-        </footer>
+          )}
+          <form
+            className="code-form"
+            onSubmit={(event) => {
+              event.preventDefault();
+              signIn();
+            }}
+          >
+            <input
+              value={code}
+              onChange={(event) => setCode(event.target.value)}
+              aria-label="Shop code"
+              placeholder="Shop code"
+              autoCapitalize="none"
+              autoCorrect="off"
+            />
+            <button className="hold" type="submit">
+              Open till
+            </button>
+          </form>
+          {notice && <p className="notice">{notice}</p>}
+        </section>
       </main>
     );
   }
 
   return (
-    <main className={showSlip ? "floor with-slip" : "floor"}>
-      <header className="floor-bar">
-        <div>
-          <p className="eyebrow">{current?.term}</p>
-          <h1>{current?.label}</h1>
-        </div>
-        <button className="text-button" type="button" onClick={signOut}>
-          Sign out
-        </button>
-      </header>
-      <p className="status">{PHASE[phase] ?? phase}</p>
-      <h2 className="spoken">{reply}</h2>
-      {heard && <p className="heard">Heard: {heard}</p>}
-      {notice && <p className="notice">{notice}</p>}
-      {showSlip && card && <Receipt card={card} />}
-      <div className="composer">
-        <button
-          className={listening ? "hold live" : "hold"}
-          type="button"
-          onPointerDown={pointerDown}
-          onPointerUp={pointerUp}
-          onPointerCancel={pointerUp}
-          disabled={busy}
-        >
-          {busy ? "One moment" : listening ? "Listening" : "Hold to talk"}
-        </button>
-        <details className="typed">
-          <summary>Type instead</summary>
-          <textarea value={text} onChange={(event) => setText(event.target.value)} aria-label="What to refill" />
-          <button className="ghost send" type="button" onClick={sendText} disabled={busy}>
-            Send typed line
+    <main className="phone">
+      <header className="bar">
+        <div className="bar-inner">
+          <div className="brand">
+            <span className="logo">R</span>
+            <strong>{current?.label ?? "Refill"}</strong>
+          </div>
+          <button className="pill" type="button" onClick={signOut}>
+            {language === "hi" ? "लॉग आउट" : language === "ta" ? "வெளியேறு" : "Log out"}
           </button>
-        </details>
-        <nav className="floor-links">
-          <a href="/erp">Books</a>
-          <a href="/manager">Desk</a>
-        </nav>
+        </div>
+      </header>
+      <div className="stack">
+        <p className="status">{copyFor(language).phases[phase] ?? phase}</p>
+        <section className="card speak">
+          <h2>{reply}</h2>
+          {heard && <p className="heard">{copyFor(language).heard}: {heard}</p>}
+        </section>
+        {notice && <p className="notice">{notice}</p>}
+        {showSlip && card && <Receipt card={card} language={language} />}
+        {phase !== "placed" && (
+          <details className="typed">
+            <summary>Type instead</summary>
+            <textarea value={text} onChange={(event) => setText(event.target.value)} aria-label="What to refill" />
+            <button className="send" type="button" onClick={sendText} disabled={busy}>
+              Send typed line
+            </button>
+          </details>
+        )}
       </div>
+      <footer className="dock">
+        <div className="dock-inner">
+        {phase === "placed" ? (
+          <button className="hold" type="button" onClick={startAnother}>
+            {language === "hi" ? "नया ऑर्डर" : language === "ta" ? "புதிய ஆர்டர்" : "New order"}
+          </button>
+        ) : (
+          <button
+            className={listening ? "hold split live" : card?.money ? "hold split" : "hold"}
+            type="button"
+            onPointerDown={pointerDown}
+            onPointerUp={pointerUp}
+            onPointerCancel={pointerUp}
+            disabled={busy}
+          >
+            {card?.money && <span>{inr(card.money.total)}</span>}
+            <span>{busy ? copyFor(language).busy : listening ? copyFor(language).listening : copyFor(language).hold}</span>
+          </button>
+        )}
+        </div>
+      </footer>
     </main>
   );
 }
 
-function Receipt({ card }: { card: Card }) {
+function Receipt({ card, language }: { card: Card; language: string }) {
   const placed = card.kind === "placed" || card.kind === "updated";
-  const days = card.days === 1 ? "1 day" : card.days ? `${card.days} days` : "";
+  const words = copyFor(language);
   return (
-    <article className={placed ? "slip placed" : "slip"}>
-      {placed && <p className="thanks">Okay, thank you.</p>}
-      {card.kind === "blocked" && <p className="thanks warn">Not placed</p>}
+    <article className={placed ? "card slip placed" : "card slip"}>
+      {placed && <p className="thanks">{words.thanks}</p>}
+      {card.kind === "blocked" && <p className="thanks warn">{words.notPlaced}</p>}
       {card.order_code && (
         <p className="order-code">
           {card.order_code}
           {card.version ? ` · version ${card.version}` : ""}
         </p>
       )}
-      {card.product && (
-        <p className="line-main">
-          <span>{title(card.product)}</span>
-          <span>
-            {card.qty} {card.unit}
-          </span>
-        </p>
-      )}
+      {(card.lines && card.lines.length > 0
+        ? card.lines
+        : card.product
+          ? [{ product: card.product, qty: card.qty ?? 0, unit: card.unit ?? "" }]
+          : []
+      ).map((item) => (
+        <div className="item" key={`${item.product}-${item.qty}`}>
+          <span className={`swatch ${item.product}`} aria-hidden="true">{title(item.product).slice(0, 1)}</span>
+          <div className="item-copy">
+            <strong>{title(item.product)}</strong>
+            <span>
+              {item.qty} {item.unit === "l" ? "litre" : item.unit}
+            </span>
+          </div>
+        </div>
+      ))}
+      {card.note && <p className="quiet note">{words.note}: {card.note}</p>}
       {card.kind === "amend" && card.previous_qty != null && (
         <p className="quiet">
           Change from {card.previous_qty} {card.unit}. The payment term stays.
         </p>
       )}
-      {days && <p className="quiet">Warehouse delivery in {days}</p>}
+      <div className="rows">
+        {card.arrives && (
+          <div>
+            <span>{words.arrives}</span>
+            <strong>{dueLabel(card.arrives)}</strong>
+          </div>
+        )}
+        {card.money && (
+          <>
+            <div>
+              <span>{words.goods}</span>
+              <strong>{inr(card.money.goods_ex_gst)}</strong>
+            </div>
+            {card.money.discount > 0 && (
+              <div>
+                <span>Discount</span>
+                <strong>{inr(card.money.discount)}</strong>
+              </div>
+            )}
+            <div>
+              <span>{words.delivery}</span>
+              <strong>{inr(card.money.delivery_ex_gst)}</strong>
+            </div>
+            <div>
+              <span>{words.gst}</span>
+              <strong>{inr(card.money.cgst + card.money.sgst)}</strong>
+            </div>
+            <div className="grand">
+              <span>{words.total}</span>
+              <strong>{inr(card.money.total)}</strong>
+            </div>
+          </>
+        )}
+      </div>
       {card.kind === "blocked" && card.balance != null && card.limit != null && (
         <p className="quiet">
-          Owes {inr(card.balance)}. Limit {inr(card.limit)}.
-        </p>
-      )}
-      {card.money && (
-        <dl className="totals">
-          <div>
-            <dt>Goods</dt>
-            <dd>{inr(card.money.goods_ex_gst)}</dd>
-          </div>
-          <div>
-            <dt>Discount</dt>
-            <dd>{inr(card.money.discount)}</dd>
-          </div>
-          <div>
-            <dt>Delivery</dt>
-            <dd>{inr(card.money.delivery_ex_gst)}</dd>
-          </div>
-          <div>
-            <dt>CGST</dt>
-            <dd>{inr(card.money.cgst)}</dd>
-          </div>
-          <div>
-            <dt>SGST</dt>
-            <dd>{inr(card.money.sgst)}</dd>
-          </div>
-          <div className="grand">
-            <dt>Total</dt>
-            <dd>{inr(card.money.total)}</dd>
-          </div>
-        </dl>
-      )}
-      {card.payment && (
-        <p className="pay">
-          <span>{TERMS[card.payment.term_code] ?? card.payment.term_code}</span>
-          <span>Due {dueLabel(card.payment.due_date)}</span>
+          {words.owes} {inr(card.balance)}. Limit {inr(card.limit)}.
         </p>
       )}
       {card.kind === "updated" && card.difference != null && (
-        <p className="quiet">Same order. Difference {inr(card.difference)}.</p>
+        <p className="quiet">{words.sameOrder} {inr(card.difference)}.</p>
       )}
-      {card.kind === "summary" && <p className="quiet">Nothing is checked until you say yes.</p>}
-      {card.kind === "quote" && <p className="quiet">Say yes once more and the order is written.</p>}
+      {card.kind === "summary" && <p className="quiet">{words.waitYes}</p>}
+      {card.kind === "quote" && <p className="quiet">{words.sayYes}</p>}
     </article>
   );
 }

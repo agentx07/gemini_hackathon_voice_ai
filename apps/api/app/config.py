@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     books_mode: str = "mock"
     log_level: str = "INFO"
     session_idle_minutes: int = 30
+    manager_code: str = "desk-4821"
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
 
     @property

@@ -6,11 +6,11 @@ from uuid import uuid4
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import turns
+from . import turns, voice
 from .config import settings
 from .gemini import GeminiNotConfigured
 from .erp_read import books
@@ -63,11 +63,25 @@ class SessionIn(BaseModel):
     shop_code: str
 
 
+class TokenIn(BaseModel):
+    token: str
+
+
+class ManagerIn(BaseModel):
+    code: str
+
+
 class TurnIn(BaseModel):
     token: str
     text: str
     client_turn_id: str
     confirm_on: date | None = None
+
+
+class SpeakIn(BaseModel):
+    token: str
+    text: str
+    language: str = "en"
 
 
 @app.get("/health")
@@ -113,8 +127,28 @@ def current(token: str):
         raise HTTPException(status_code=401, detail="Idle for 30 minutes. Tap the shop again") from None
 
 
+@app.post("/v1/sessions/new-order")
+def another_order(body: TokenIn):
+    try:
+        return turns.new_order(body.token)
+    except KeyError:
+        raise HTTPException(status_code=401, detail="Tap the shop again") from None
+    except TimeoutError:
+        raise HTTPException(status_code=401, detail="Idle for 30 minutes. Tap the shop again") from None
+
+
+@app.post("/v1/manager")
+def manager_session(body: ManagerIn):
+    try:
+        return turns.open_manager(body.code)
+    except KeyError:
+        raise HTTPException(status_code=401, detail="That manager code is not recognised") from None
+
+
 @app.get("/v1/erp")
-def erp_snapshot():
+def erp_snapshot(token: str | None = None):
+    if not token or not turns.manager_live(token):
+        raise HTTPException(status_code=401, detail="Manager code required")
     return books()
 
 
@@ -126,6 +160,20 @@ def turn(body: TurnIn):
         raise HTTPException(status_code=401, detail="Tap the shop again") from None
     except TimeoutError:
         raise HTTPException(status_code=401, detail="Idle for 30 minutes. Tap the shop again") from None
+
+
+@app.post("/v1/speak")
+def speak(body: SpeakIn):
+    try:
+        turns.current_session(body.token)
+    except KeyError:
+        raise HTTPException(status_code=401, detail="Tap the shop again") from None
+    except TimeoutError:
+        raise HTTPException(status_code=401, detail="Idle for 30 minutes. Tap the shop again") from None
+    audio = voice.synthesize(body.text, body.language)
+    if not audio:
+        raise HTTPException(status_code=422, detail="Nothing to say")
+    return Response(content=audio, media_type="audio/mpeg")
 
 
 @app.post("/v1/turns/audio")

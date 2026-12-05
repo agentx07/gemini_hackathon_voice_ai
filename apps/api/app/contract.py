@@ -26,20 +26,24 @@ Reason = Literal[
 ]
 
 
+class Line(BaseModel):
+    product_text: str
+    qty: float
+    unit: Literal["kg", "l", "pc"]
+
+
 class Slots(BaseModel):
     product_text: str | None = None
     qty: float | None = None
     unit: Literal["kg", "l", "pc"] | None = None
     days: Literal[1, 2, 4] | None = None
+    lines: list[Line] = []
+    note: str = ""
 
     def missing(self) -> list[str]:
         gaps: list[str] = []
-        if not self.product_text:
+        if not self.lines:
             gaps.append("product")
-        if self.qty is None:
-            gaps.append("qty")
-        if self.unit is None:
-            gaps.append("unit")
         if self.days is None:
             gaps.append("days")
         return gaps

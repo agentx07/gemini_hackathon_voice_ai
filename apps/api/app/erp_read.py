@@ -3,22 +3,41 @@
 from .config import settings
 
 
+def warehouse_name() -> str:
+    if settings.books_mode == "db":
+        try:
+            from .db import connect
+
+            with connect() as conn:
+                cur = conn.cursor()
+                cur.execute("select warehouse_name from dim_warehouse order by warehouse_key limit 1")
+                row = cur.fetchone()
+                if row and row["warehouse_name"]:
+                    return row["warehouse_name"]
+        except Exception:
+            return "Chennai warehouse"
+    return "Chennai warehouse"
+
+
 def books() -> dict:
     if settings.books_mode == "db":
-        return _books_db()
-    from . import books_mock
+        payload = _books_db()
+    else:
+        from . import books_mock
 
-    accounts = _accounts(books_mock.JOURNAL)
-    orders = []
-    for order in books_mock.ORDERS.values():
-        orders.append(_order_row(order))
-    orders.sort(key=lambda row: row["order_code"])
-    return {
-        "accounts": accounts,
-        "orders": orders,
-        "journal": list(books_mock.JOURNAL),
-        "events": list(books_mock.EVENTS),
-    }
+        accounts = _accounts(books_mock.JOURNAL)
+        orders = []
+        for order in books_mock.ORDERS.values():
+            orders.append(_order_row(order))
+        orders.sort(key=lambda row: row["order_code"])
+        payload = {
+            "accounts": accounts,
+            "orders": orders,
+            "journal": list(books_mock.JOURNAL),
+            "events": list(books_mock.EVENTS),
+        }
+    payload["warehouse_name"] = warehouse_name()
+    return payload
 
 
 def _books_db() -> dict:

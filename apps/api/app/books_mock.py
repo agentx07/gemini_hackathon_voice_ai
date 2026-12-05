@@ -27,6 +27,15 @@ SHOPS = {
         "balance": 0.0,
         "limit": 5000.0,
     },
+    "kilpauk": {
+        "name": "Kilpauk",
+        "term_code": "NET14",
+        "due_days": 14,
+        "kind": "credit",
+        "discount_pct": 0.0,
+        "balance": 0.0,
+        "limit": 20000.0,
+    },
 }
 
 PRICES = {
@@ -72,9 +81,18 @@ NEXT_ORDER = 1025
 NEXT_JOURNAL = 1
 
 
-def _money(shop: dict, product: str, qty: float) -> Money:
-    price = PRICES[product][0]
-    goods = round(price * qty, 2)
+def _order_lines(slots: Slots):
+    if slots.lines:
+        return slots.lines
+    if slots.product_text and slots.qty is not None and slots.unit is not None:
+        from .contract import Line
+
+        return [Line(product_text=slots.product_text, qty=slots.qty, unit=slots.unit)]
+    return []
+
+
+def _money(shop: dict, lines) -> Money:
+    goods = round(sum(PRICES[line.product_text][0] * line.qty for line in lines), 2)
     discount = round(goods * shop["discount_pct"], 2)
     taxable = round(goods - discount + DELIVERY_EX_GST, 2)
     gst = round(taxable * 0.05, 2)
@@ -93,13 +111,17 @@ def _money(shop: dict, product: str, qty: float) -> Money:
 
 def check_refill(shop_code: str, slots: Slots, active_order_code: str | None, confirm_on: date) -> CheckResult:
     shop = SHOPS[shop_code]
-    product = slots.product_text or ""
-    price_row = PRICES.get(product)
-    if price_row is None or slots.qty is None or slots.unit is None or slots.days is None:
+    lines = _order_lines(slots)
+    if slots.days is None or not lines:
         return CheckResult(ok=False, phase="collecting", reason="missing_slot")
-    if price_row[1] != slots.unit:
-        return CheckResult(ok=False, phase="collecting", reason="missing_slot", say={"unit": price_row[1]})
-    money = _money(shop, product, slots.qty)
+    for item in lines:
+        price_row = PRICES.get(item.product_text)
+        if price_row is None:
+            return CheckResult(ok=False, phase="collecting", reason="missing_slot")
+        item.unit = price_row[1]
+    money = _money(shop, lines)
+    product = lines[0].product_text
+    price_row = PRICES[product]
     if shop["kind"] == "credit" and shop["balance"] + money.total > shop["limit"]:
         return CheckResult(
             ok=False,
@@ -107,7 +129,7 @@ def check_refill(shop_code: str, slots: Slots, active_order_code: str | None, co
             reason="credit_limit",
             say={"balance": shop["balance"], "limit": shop["limit"], "currency": "INR"},
         )
-    quote_id = f"q_{shop_code}_{product}_{slots.qty}"
+    quote_id = f"q_{shop_code}_{product}_{lines[0].qty}"
     due = confirm_on + timedelta(days=shop["due_days"])
     payment = Payment(
         term_code=shop["term_code"],
@@ -116,9 +138,9 @@ def check_refill(shop_code: str, slots: Slots, active_order_code: str | None, co
         kind=shop["kind"],
     )
     summary = Summary(
-        product_name=price_row[2],
-        qty=slots.qty,
-        unit=slots.unit,
+        product_name=", ".join(PRICES[item.product_text][2] for item in lines),
+        qty=lines[0].qty,
+        unit=lines[0].unit,
         days=slots.days,
         shop_name=shop["name"],
     )
@@ -156,15 +178,18 @@ def commit_order(shop_code: str, quote_id: str, client_turn_id: str) -> OrderRes
     if active and active in ORDERS:
         previous_money = ORDERS[active]["money"]
         previous_total = ORDERS[active]["total"]
-        previous_qty = ORDERS[active]["qty"]
+        previous_slots = ORDERS[active].get("slots", slots)
         version = ORDERS[active]["version"] + 1
         ORDERS[active].update(
             {
                 "qty": slots["qty"],
                 "unit": slots["unit"],
                 "days": slots["days"],
+                "product_name": summary["product_name"],
                 "total": money["total"],
                 "money": money,
+                "slots": slots,
+                "note": slots.get("note", ""),
                 "version": version,
                 "status": "placed",
             }
@@ -178,7 +203,7 @@ def commit_order(shop_code: str, quote_id: str, client_turn_id: str) -> OrderRes
                 "after_total": money["total"],
             }
         )
-        _post_difference(active, shop_code, summary["shop_name"], previous_money, money, slots, previous_qty)
+        _post_difference(active, shop_code, summary["shop_name"], previous_money, money, previous_slots, slots)
         result = OrderResult(
             ok=True,
             order_code=active,
@@ -207,6 +232,8 @@ def commit_order(shop_code: str, quote_id: str, client_turn_id: str) -> OrderRes
             "term_code": payment["term_code"],
             "due_date": payment["due_date"],
             "status": "placed",
+            "slots": slots,
+            "note": slots.get("note", ""),
         }
         EVENTS.append(
             {
@@ -231,8 +258,13 @@ def commit_order(shop_code: str, quote_id: str, client_turn_id: str) -> OrderRes
     return result
 
 
+def _cogs(slots: dict) -> float:
+    rows = slots.get("lines") or [{"product_text": slots["product_text"], "qty": slots["qty"]}]
+    return round(sum(COSTS[row["product_text"]] * row["qty"] for row in rows), 2)
+
+
 def _post_sale(order_code: str, shop_code: str, shop_name: str, money: dict, slots: dict) -> None:
-    cogs = round(COSTS[slots["product_text"]] * slots["qty"], 2)
+    cogs = _cogs(slots)
     lines = [
         ("AR", "Accounts receivable", money["total"], 0),
         ("SALES", "Sales", 0, money["goods_ex_gst"]),
@@ -247,13 +279,13 @@ def _post_sale(order_code: str, shop_code: str, shop_name: str, money: dict, slo
     _append_journal(order_code, shop_code, shop_name, "Invoice", lines)
 
 
-def _post_difference(order_code: str, shop_code: str, shop_name: str, before: dict, after: dict, slots: dict, previous_qty: float) -> None:
+def _post_difference(order_code: str, shop_code: str, shop_name: str, before: dict, after: dict, before_slots: dict, after_slots: dict) -> None:
     goods = round(after["goods_ex_gst"] - before["goods_ex_gst"], 2)
     discount = round(after["discount"] - before["discount"], 2)
     cgst = round(after["cgst"] - before["cgst"], 2)
     sgst = round(after["sgst"] - before["sgst"], 2)
     total = round(after["total"] - before["total"], 2)
-    cogs = round(COSTS[slots["product_text"]] * (slots["qty"] - previous_qty), 2)
+    cogs = round(_cogs(after_slots) - _cogs(before_slots), 2)
     lines = [
         ("AR", "Accounts receivable", total, 0),
         ("SALES", "Sales", 0, goods),

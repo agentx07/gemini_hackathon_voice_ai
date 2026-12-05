@@ -1,26 +1,30 @@
 """One shop turn. Gemini will replace the text parser. The phase rules stay."""
 
+import hmac
 import logging
+import re
 from datetime import date, datetime, timedelta, timezone
 from uuid import uuid4
 
 from .config import settings
+from .erp_read import warehouse_name
 from .contract import Slots
 from .gemini import GeminiHeardError, GeminiNotConfigured, Heard, hear
 from .fulfillment import check_refill
 from .logging_config import log_event
 from .orders import cancel_open, commit_order
 from .phases import can_check, can_commit
-from .say import line, when_phrase
-from .understand import classify, detect_language, read_slots
+from .say import arrive_label, line, spoken_items, spoken_unit
+from .understand import CANON_UNIT, canonical_product, classify, detect_language, language_from_clip, read_slots
 
 logger = logging.getLogger("app.turns")
 IDLE = timedelta(minutes=settings.session_idle_minutes)
 SESSIONS: dict[str, dict] = {}
+MANAGERS: dict[str, datetime] = {}
 
 
 def open_session(shop_code: str) -> dict:
-    if shop_code not in ("anna-nagar", "t-nagar"):
+    if shop_code not in ("anna-nagar", "t-nagar", "kilpauk"):
         raise KeyError(shop_code)
     token = uuid4().hex
     SESSIONS[token] = _fresh(shop_code)
@@ -36,6 +40,46 @@ def resume_session(token: str) -> dict:
 
 def current_session(token: str) -> dict:
     return _public(_live(token))
+
+
+def new_order(token: str) -> dict:
+    state = _live(token)
+    shop = state["shop_code"]
+    language = state.get("language", "en")
+    fresh = _fresh(shop)
+    fresh["token"] = token
+    fresh["language"] = language
+    state.clear()
+    state.update(fresh)
+    SESSIONS[token] = state
+    log_event(logger, "session.new_order", shop_code=shop, token_tail=token[-6:])
+    return _public(state)
+
+
+def open_manager(code: str) -> dict:
+    expected = settings.manager_code.strip()
+    given = code.strip()
+    try:
+        same = bool(expected) and hmac.compare_digest(given, expected)
+    except (TypeError, ValueError):
+        same = False
+    if not same:
+        raise KeyError(code)
+    token = uuid4().hex
+    MANAGERS[token] = _now()
+    log_event(logger, "manager.open", token_tail=token[-6:])
+    return {"token": token, "role": "manager", "warehouse_name": warehouse_name()}
+
+
+def manager_live(token: str) -> bool:
+    opened = MANAGERS.get(token)
+    if opened is None:
+        return False
+    if _now() - opened > IDLE:
+        MANAGERS.pop(token, None)
+        return False
+    MANAGERS[token] = _now()
+    return True
 
 
 def take_turn(token: str, text: str, client_turn_id: str, confirm_on: date | None = None) -> dict:
@@ -76,7 +120,7 @@ def take_audio_turn(token: str, audio: bytes, mime_type: str, client_turn_id: st
         return state["turns"][client_turn_id]
     state["last_active"] = _now()
     before = state["phase"]
-    card = {"phase": before, "slots": state["slots"].model_dump(), "order_code": state["order_code"], "shop_code": state["shop_code"]}
+    card = {"phase": before, "slots": state["slots"].model_dump(), "order_code": state["order_code"], "shop_code": state["shop_code"], "language": state.get("language", "en")}
     try:
         heard = hear(audio, mime_type, card)
     except GeminiNotConfigured:
@@ -92,33 +136,80 @@ def take_audio_turn(token: str, audio: bytes, mime_type: str, client_turn_id: st
         state["turns"][client_turn_id] = reply
         return reply
 
-    state["language"] = heard.language
     state["transcript"] = heard.transcript
-    log_event(logger, "turn.audio", shop_code=state["shop_code"], phase=before, kind=heard.kind, language=heard.language, transcript=heard.transcript)
+    if _keeps_the_same_day(heard.transcript):
+        heard.days = None
+    state["language"] = _language_after_clip(state, heard)
     day = confirm_on or date.today()
-    if heard.kind == "unclear":
-        reply = _reply(state, line(state["language"], "unheard"))
-    elif heard.kind in ("yes", "no"):
-        reply = _apply(state, heard.kind, heard.transcript, client_turn_id, day)
+    state["confirm_on"] = day
+    kind = _kind_from_audio(heard)
+    log_event(logger, "turn.audio", shop_code=state["shop_code"], phase=before, kind=kind, language=state["language"], transcript=heard.transcript)
+    if kind == "unclear":
+        reply = _restate(state)
+    elif kind in ("yes", "no", "repeat"):
+        reply = _apply(state, kind, heard.transcript, client_turn_id, day)
     else:
-        reply = _fill_slots(state, _merge_slots(state["slots"], heard), client_turn_id, day)
+        slots = _merge_slots(state["slots"], heard)
+        if not heard.items and heard.transcript:
+            slots = read_slots(heard.transcript, slots)
+        reply = _fill_slots(state, slots, client_turn_id, day)
     state["turns"][client_turn_id] = reply
     log_event(logger, "turn.done", shop_code=state["shop_code"], from_phase=before, phase=state["phase"], order_code=state["order_code"])
     return reply
 
 
+def _language_after_clip(state: dict, heard: Heard) -> str:
+    return language_from_clip(heard.transcript or "", heard.language, state.get("language", "en"))
+
+
+def _kind_from_audio(heard: Heard) -> str:
+    guessed = classify(heard.transcript) if heard.transcript else "unclear"
+    if heard.kind in ("yes", "no", "repeat"):
+        if guessed == "slots":
+            return "slots"
+        return heard.kind
+    if heard.kind == "unclear":
+        if heard.items or guessed == "slots":
+            return "slots"
+        return "unclear"
+    if guessed in ("yes", "no", "repeat") and not heard.items:
+        return guessed
+    if guessed == "slots" or heard.items:
+        return "slots"
+    return "unclear"
+
+
 def _merge_slots(current: Slots, heard: Heard) -> Slots:
+    from .contract import Line
+
+    if heard.items:
+        lines = []
+        for item in heard.items:
+            name = canonical_product(item.product_text)
+            if not name:
+                continue
+            lines.append(Line(product_text=name, qty=item.qty, unit=CANON_UNIT.get(name, item.unit)))
+        if not lines:
+            lines = list(current.lines)
+    else:
+        lines = list(current.lines)
+    first = lines[0] if lines else None
     return Slots(
-        product_text=heard.product_text or current.product_text,
-        qty=current.qty if heard.qty is None else heard.qty,
-        unit=heard.unit or current.unit,
+        product_text=None if first is None else first.product_text,
+        qty=None if first is None else first.qty,
+        unit=None if first is None else first.unit,
         days=current.days if heard.days is None else heard.days,
+        lines=lines,
+        note=heard.note or current.note,
     )
 
 
 def _apply(state: dict, kind: str, text: str, client_turn_id: str, confirm_on: date) -> dict:
-    if kind == "unclear":
-        return _reply(state, line(state.get("language", "en"), "unclear"))
+    state["confirm_on"] = confirm_on
+    if state["phase"] == "placed" and kind != "slots":
+        return _reply(state, "")
+    if kind in ("unclear", "repeat"):
+        return _restate(state)
 
     if kind == "no":
         language = state.get("language", "en")
@@ -138,9 +229,12 @@ def _apply(state: dict, kind: str, text: str, client_turn_id: str, confirm_on: d
 
 
 def _fill_slots(state: dict, slots: Slots, client_turn_id: str, confirm_on: date) -> dict:
-    del client_turn_id, confirm_on
+    del client_turn_id
+    state["confirm_on"] = confirm_on
+    if state["phase"] == "placed" and state.get("order_code") and (slots.missing() or slots.qty == state["slots"].qty):
+        return _reply(state, "")
     previous_qty = state["slots"].qty
-    state["slots"] = slots
+    state["slots"] = _known_products(slots)
     gaps = state["slots"].missing()
     if gaps:
         state["phase"] = "collecting"
@@ -160,32 +254,36 @@ def _fill_slots(state: dict, slots: Slots, client_turn_id: str, confirm_on: date
                 order=state["order_code"],
                 previous=previous_qty,
                 qty=state["slots"].qty,
-                unit=state["slots"].unit,
+                unit=spoken_unit(state.get("language", "en"), state["slots"].unit),
             ),
         )
 
     state["phase"] = "awaiting_summary_yes"
     state["money"] = None
     state["payment"] = None
-    shop = "Anna Nagar" if state["shop_code"] == "anna-nagar" else "T Nagar"
-    slot = state["slots"]
     language = state.get("language", "en")
     _remember(state, "summary")
-    return _reply(
-        state,
-        line(
-            language,
-            "summary",
-            qty=slot.qty,
-            unit=slot.unit,
-            product=slot.product_text,
-            when=when_phrase(language, slot.days or 1),
-            shop=shop,
-        ),
-    )
+    return _reply(state, line(language, "summary", **_order_fields(state)))
+
+
+def _known_products(slots: Slots) -> Slots:
+    from .contract import Line
+
+    lines = []
+    for item in slots.lines:
+        name = canonical_product(item.product_text)
+        if not name:
+            continue
+        lines.append(Line(product_text=name, qty=item.qty, unit=CANON_UNIT.get(name, item.unit)))  # type: ignore[arg-type]
+    if not lines:
+        return slots
+    first = lines[0]
+    return slots.model_copy(update={"lines": lines, "product_text": first.product_text, "qty": first.qty, "unit": first.unit})
 
 
 def _yes(state: dict, client_turn_id: str, confirm_on: date) -> dict:
+    state["confirm_on"] = confirm_on
+    state["slots"] = _known_products(state["slots"])
     phase = state["phase"]
     if can_check(phase):
         result = check_refill(state["shop_code"], state["slots"], state["order_code"] if phase == "awaiting_amend_yes" else None, confirm_on)
@@ -208,6 +306,8 @@ def _yes(state: dict, client_turn_id: str, confirm_on: date) -> dict:
                 state["phase"] = "needs_manager"
                 _remember(state, "manager")
                 return _reply(state, line(state.get("language", "en"), "manager"))
+            if result.reason == "missing_slot":
+                return _reply(state, line(state.get("language", "en"), "ask_again"))
             state["phase"] = "placed" if state["order_code"] else "collecting"
             _remember(state, "cannot")
             return _reply(state, line(state.get("language", "en"), "cannot"))
@@ -225,8 +325,7 @@ def _yes(state: dict, client_turn_id: str, confirm_on: date) -> dict:
                 state.get("language", "en"),
                 "quote",
                 total=money.total,
-                term=payment.term_code,
-                due=payment.due_date,
+                **_when_fields(state),
             ),
         )
 
@@ -253,8 +352,7 @@ def _yes(state: dict, client_turn_id: str, confirm_on: date) -> dict:
                     version=result.version,
                     total=result.total,
                     difference=result.difference,
-                    term=result.term_code,
-                    due=result.due_date,
+                    **_when_fields(state),
                 ),
             )
         _remember(state, "placed", version=result.version)
@@ -265,12 +363,65 @@ def _yes(state: dict, client_turn_id: str, confirm_on: date) -> dict:
                 "placed",
                 order=result.order_code,
                 total=result.total,
-                term=result.term_code,
-                due=result.due_date,
+                **_when_fields(state),
             ),
         )
 
+    if state["phase"] == "placed":
+        return _reply(state, "")
     return _reply(state, line(state.get("language", "en"), "need_slots"))
+
+
+def _when_fields(state: dict) -> dict:
+    slot = state["slots"]
+    days = slot.days or 1
+    confirm = state.get("confirm_on") or date.today()
+    language = state.get("language", "en")
+    return {"days": days, "arrives": arrive_label(confirm + timedelta(days=int(days)), language)}
+
+
+def _keeps_the_same_day(text: str) -> bool:
+    if not text:
+        return False
+    if not re.search(r"us din|is din|usi din|उस दिन|அதே நாள்", text, re.IGNORECASE):
+        return False
+    return re.search(r"\b[124]\b", text) is None
+
+
+def _order_fields(state: dict) -> dict:
+    language = state.get("language", "en")
+    return {"items": spoken_items(language, state["slots"].lines), **_when_fields(state)}
+
+
+def _restate(state: dict) -> dict:
+    language = state.get("language", "en")
+    phase = state["phase"]
+    slot = state["slots"]
+    if phase == "placed":
+        return _reply(state, "")
+    if phase in ("quoted", "quoted_amendment") and state.get("money"):
+        _remember(state, "quote")
+        return _reply(
+            state,
+            line(language, "repeat_quote", total=state["money"]["total"], **_when_fields(state)),
+        )
+    if phase == "awaiting_amend_yes" and state.get("card"):
+        previous = state["card"].get("previous_qty")
+        _remember(state, "amend", previous_qty=previous)
+        return _reply(
+            state,
+            line(
+                language,
+                "repeat_amend",
+                order=state.get("order_code") or "",
+                previous=previous or 0,
+                qty=slot.qty or 0,
+                unit=spoken_unit(language, slot.unit),
+            ),
+        )
+    if slot.lines and slot.days:
+        return _reply(state, line(language, "repeat_summary", **_order_fields(state)))
+    return _reply(state, line(language, "ask_again"))
 
 
 def _ask_key(gap: str) -> str:
@@ -327,6 +478,12 @@ def _remember(state: dict, kind: str, **extra: object) -> None:
         "days": slot.days,
         "money": state.get("money"),
         "payment": state.get("payment"),
+        "lines": [
+            {"product": item.product_text, "qty": item.qty, "unit": item.unit}
+            for item in state["slots"].lines
+        ],
+        "note": state["slots"].note,
+        "arrives": _arrive_iso(state),
         "order_code": state.get("order_code"),
         "version": extra.get("version"),
         "difference": extra.get("difference"),
@@ -335,6 +492,14 @@ def _remember(state: dict, kind: str, **extra: object) -> None:
         "balance": extra.get("balance"),
         "limit": extra.get("limit"),
     }
+
+
+def _arrive_iso(state: dict) -> str | None:
+    days = state["slots"].days
+    confirm = state.get("confirm_on")
+    if not days or not confirm:
+        return None
+    return (confirm + timedelta(days=int(days))).isoformat()
 
 
 def _reply(state: dict, text: str) -> dict:

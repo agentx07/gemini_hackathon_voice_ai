@@ -10,6 +10,7 @@ from pydantic import BaseModel, ValidationError
 from .config import settings
 from .logging_config import log_event
 from .prompt import HEAR_INSTRUCTION
+from .understand import normalize_language
 
 logger = logging.getLogger("app.gemini")
 
@@ -27,20 +28,28 @@ class GeminiHeardError(RuntimeError):
         self.code = code
 
 
+class HeardItem(BaseModel):
+    product_text: str
+    qty: float
+    unit: Literal["kg", "l", "pc"]
+
+
 class Heard(BaseModel):
     transcript: str = ""
-    kind: Literal["slots", "yes", "no", "unclear"] = "unclear"
+    kind: Literal["slots", "yes", "no", "repeat", "unclear"] = "unclear"
     product_text: str | None = None
     qty: float | None = None
     unit: Literal["kg", "l", "pc"] | None = None
     days: Literal[1, 2, 4] | None = None
-    language: Literal["en", "hi", "ta"] = "en"
+    language: str = "en"
+    items: list[HeardItem] = []
+    note: str = ""
 
 
 def parse_heard(raw: str | dict) -> Heard:
     data = json.loads(raw) if isinstance(raw, str) else dict(raw)
     kind = data.get("kind")
-    if kind not in ("slots", "yes", "no", "unclear"):
+    if kind not in ("slots", "yes", "no", "repeat", "unclear"):
         kind = "unclear"
     unit = data.get("unit")
     if unit not in ("kg", "l", "pc"):
@@ -60,8 +69,27 @@ def parse_heard(raw: str | dict) -> Heard:
         product = product.strip().lower() or None
     else:
         product = None
-    language = data.get("language") if data.get("language") in ("en", "hi", "ta") else "en"
+    language = normalize_language(None if data.get("language") is None else str(data.get("language")), "en")
     transcript = str(data.get("transcript") or "").strip()[:500]
+    note = str(data.get("note") or "").strip()[:240]
+    items: list[HeardItem] = []
+    for raw_item in data.get("items") or []:
+        if not isinstance(raw_item, dict):
+            continue
+        item_unit = raw_item.get("unit")
+        item_product = str(raw_item.get("product_text") or "").strip().lower()
+        try:
+            item_qty = float(raw_item.get("qty"))
+        except (TypeError, ValueError):
+            continue
+        if item_unit in ("kg", "l", "pc") and item_product and item_qty > 0:
+            items.append(HeardItem(product_text=item_product, qty=item_qty, unit=item_unit))
+    if not items and product and qty and unit:
+        items.append(HeardItem(product_text=product, qty=qty, unit=unit))
+    if items:
+        product = items[0].product_text
+        qty = items[0].qty
+        unit = items[0].unit
     try:
         return Heard(
             transcript=transcript,
@@ -71,6 +99,8 @@ def parse_heard(raw: str | dict) -> Heard:
             unit=unit,
             days=days,
             language=language,
+            items=items,
+            note=note,
         )
     except ValidationError as exc:
         raise GeminiHeardError("bad_json") from exc
@@ -78,7 +108,7 @@ def parse_heard(raw: str | dict) -> Heard:
 
 def normalize_mime(mime_type: str) -> str:
     base = (mime_type or "audio/webm").split(";", 1)[0].strip().lower()
-    if base in ("audio/webm", "audio/mp4", "audio/wav", "audio/mpeg"):
+    if base in ("audio/webm", "audio/mp4", "audio/wav", "audio/mpeg", "audio/ogg"):
         return base
     return "audio/webm"
 
