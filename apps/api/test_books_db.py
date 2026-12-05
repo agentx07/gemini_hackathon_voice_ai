@@ -2,7 +2,8 @@
 
 Run on a FRESH database, because stock and balances change as the tests run:
   docker compose down -v; docker compose up -d
-  load schema.sql then seed.sql (see vaibhav.md)
+  Get-Content apps\api\sql\schema.sql -Raw | docker compose exec -T postgres psql -U refill -d refill
+  Get-Content apps\api\sql\seed.sql -Raw | docker compose exec -T postgres psql -U refill -d refill
   $env:BOOKS_MODE='db'; .\\.venv\\Scripts\\python.exe apps\\api\\test_books_db.py
 """
 
