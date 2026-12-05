@@ -1,7 +1,6 @@
 # One replica stays inside the free always-on pool. Sessions live in that process.
 build:
   system: docker
-  dockerfile_path: ./Dockerfile
   max_cpu: 1
   max_memory: 3072
 
