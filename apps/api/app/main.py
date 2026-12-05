@@ -3,13 +3,14 @@ import time
 from datetime import date
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from . import turns
 from .config import settings
+from .gemini import GeminiNotConfigured
 from .erp_read import books
 from .logging_config import configure_logging, log_event, request_id_var
 
@@ -119,6 +120,24 @@ def erp_snapshot():
 def turn(body: TurnIn):
     try:
         return turns.take_turn(body.token, body.text, body.client_turn_id, body.confirm_on)
+    except KeyError:
+        raise HTTPException(status_code=401, detail="Tap the shop again") from None
+    except TimeoutError:
+        raise HTTPException(status_code=401, detail="Idle for 30 minutes. Tap the shop again") from None
+
+
+@app.post("/v1/turns/audio")
+async def turn_audio(
+    token: str = Form(...),
+    client_turn_id: str = Form(...),
+    audio: UploadFile = File(...),
+    confirm_on: date | None = Form(None),
+):
+    payload = await audio.read()
+    try:
+        return turns.take_audio_turn(token, payload, audio.content_type or "audio/webm", client_turn_id, confirm_on)
+    except GeminiNotConfigured:
+        raise HTTPException(status_code=503, detail="Add GEMINI_API_KEY to .env and restart the API.") from None
     except KeyError:
         raise HTTPException(status_code=401, detail="Tap the shop again") from None
     except TimeoutError:

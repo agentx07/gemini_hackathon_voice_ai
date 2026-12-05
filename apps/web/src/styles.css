@@ -108,6 +108,9 @@ textarea {
 }
 
 .hold:disabled { opacity: 0.6; }
+.hold.live { background: #8c3b22; }
+.hold { touch-action: none; }
+.send { width: 100%; margin-top: 0.5rem; min-height: 2.8rem; border-radius: 1rem; }
 
 .erp {
   display: grid;

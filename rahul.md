@@ -6,8 +6,9 @@ Local stack is created. GitHub push is waiting for Vaibhav’s new account. You 
 
 - [x] Shop page for laptop, phone, and iPad, with Books and Desk links
 - [x] Phase machine and the two yeses, with a text stand-in so the flow runs before Gemini
-- [ ] Replace `understand.py` with Gemini audio in `gemini.py`
-- [ ] Send the real mic clip on finger-up
+- [x] `feature/voice-agent` hears a clip through Gemini and keeps the phase guard
+- [x] Hold to talk records the mic and posts `/v1/turns/audio`
+- [ ] Put `GEMINI_API_KEY` in `.env` and try one real clip on the phone
 - [ ] Speak the reply with a Hindi or Tamil voice when the phone has one
 - [ ] Unclear yes stays in the same phase
 - [ ] Switch `BOOKS_MODE=db` only after his pull request is on main

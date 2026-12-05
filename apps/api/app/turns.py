@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from .config import settings
 from .contract import Slots
+from .gemini import GeminiHeardError, GeminiNotConfigured, Heard, hear
 from .fulfillment import check_refill
 from .logging_config import log_event
 from .orders import cancel_open, commit_order
@@ -66,6 +67,53 @@ def take_turn(token: str, text: str, client_turn_id: str, confirm_on: date | Non
     return reply
 
 
+def take_audio_turn(token: str, audio: bytes, mime_type: str, client_turn_id: str, confirm_on: date | None = None) -> dict:
+    state = _live(token)
+    if client_turn_id in state["turns"]:
+        log_event(logger, "turn.replay", shop_code=state["shop_code"], client_turn_id=client_turn_id)
+        return state["turns"][client_turn_id]
+    state["last_active"] = _now()
+    before = state["phase"]
+    card = {"phase": before, "slots": state["slots"].model_dump(), "order_code": state["order_code"], "shop_code": state["shop_code"]}
+    try:
+        heard = hear(audio, mime_type, card)
+    except GeminiNotConfigured:
+        raise
+    except GeminiHeardError as exc:
+        log_event(logger, "turn.unheard", shop_code=state["shop_code"], code=exc.code)
+        reply = _reply(state, "I didn't catch that. Hold the button and say it again.")
+        state["turns"][client_turn_id] = reply
+        return reply
+    except Exception:
+        logger.exception("gemini.failed")
+        reply = _reply(state, "I didn't catch that. Hold the button and say it again.")
+        state["turns"][client_turn_id] = reply
+        return reply
+
+    state["language"] = heard.language
+    state["transcript"] = heard.transcript
+    log_event(logger, "turn.audio", shop_code=state["shop_code"], phase=before, kind=heard.kind, language=heard.language, transcript=heard.transcript)
+    day = confirm_on or date.today()
+    if heard.kind == "unclear":
+        reply = _reply(state, "I didn't catch that. Hold the button and say it again.")
+    elif heard.kind in ("yes", "no"):
+        reply = _apply(state, heard.kind, heard.transcript, client_turn_id, day)
+    else:
+        reply = _fill_slots(state, _merge_slots(state["slots"], heard), client_turn_id, day)
+    state["turns"][client_turn_id] = reply
+    log_event(logger, "turn.done", shop_code=state["shop_code"], from_phase=before, phase=state["phase"], order_code=state["order_code"])
+    return reply
+
+
+def _merge_slots(current: Slots, heard: Heard) -> Slots:
+    return Slots(
+        product_text=heard.product_text or current.product_text,
+        qty=current.qty if heard.qty is None else heard.qty,
+        unit=heard.unit or current.unit,
+        days=current.days if heard.days is None else heard.days,
+    )
+
+
 def _apply(state: dict, kind: str, text: str, client_turn_id: str, confirm_on: date) -> dict:
     if kind == "no":
         cancel_open(state["shop_code"], state["order_code"])
@@ -79,8 +127,13 @@ def _apply(state: dict, kind: str, text: str, client_turn_id: str, confirm_on: d
     if kind == "yes":
         return _yes(state, client_turn_id, confirm_on)
 
+    return _fill_slots(state, read_slots(text, state["slots"]), client_turn_id, confirm_on)
+
+
+def _fill_slots(state: dict, slots: Slots, client_turn_id: str, confirm_on: date) -> dict:
+    del client_turn_id, confirm_on
     previous_qty = state["slots"].qty
-    state["slots"] = read_slots(text, state["slots"])
+    state["slots"] = slots
     gaps = state["slots"].missing()
     if gaps:
         state["phase"] = "collecting"
@@ -160,6 +213,8 @@ def _fresh(shop_code: str) -> dict:
         "slots": Slots(),
         "quote_id": None,
         "order_code": None,
+        "language": "en",
+        "transcript": "",
         "last_active": _now(),
         "turns": {},
     }
@@ -184,7 +239,14 @@ def _public(state: dict) -> dict:
 
 
 def _reply(state: dict, text: str) -> dict:
-    return {"reply_text": text, "phase": state["phase"], "order_code": state["order_code"], "shop_code": state["shop_code"]}
+    return {
+        "reply_text": text,
+        "phase": state["phase"],
+        "order_code": state["order_code"],
+        "shop_code": state["shop_code"],
+        "language": state.get("language", "en"),
+        "transcript": state.get("transcript", ""),
+    }
 
 
 def _now() -> datetime:
