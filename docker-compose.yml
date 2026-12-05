@@ -1,0 +1,14 @@
+# Shared local database. Both of you run this. Do not point the demo at a sleeping free host.
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: refill
+      POSTGRES_PASSWORD: refill
+      POSTGRES_DB: refill
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+volumes:
+  pgdata:
