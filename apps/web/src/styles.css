@@ -1,0 +1,201 @@
+:root {
+  color: #1a1814;
+  background: #efeae1;
+  font-family: "Segoe UI", "Helvetica Neue", sans-serif;
+  --ink: #1a1814;
+  --paper: #f7f4ee;
+  --line: #ddd4c6;
+  --rust: #8c3b22;
+  --quiet: #6d655c;
+}
+
+* { box-sizing: border-box; }
+
+body { margin: 0; }
+
+button, textarea, a { font: inherit; color: inherit; }
+
+a { text-decoration: none; }
+
+.shop, .erp, .desk {
+  min-height: 100dvh;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+
+.shop {
+  display: flex;
+  flex-direction: column;
+  max-width: 46rem;
+  margin: 0 auto;
+  padding-left: max(1rem, env(safe-area-inset-left));
+  padding-right: max(1rem, env(safe-area-inset-right));
+}
+
+.topbar, .erp-brand {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 1rem;
+  padding: 1rem 0 0.5rem;
+}
+
+.mark {
+  font-family: Palatino, "Iowan Old Style", Georgia, serif;
+  font-size: 1.4rem;
+  letter-spacing: -0.03em;
+}
+
+.top-links { display: flex; gap: 0.6rem; }
+
+.top-links a, .nav button, .choice, .hold, .ghost {
+  border: 1px solid var(--ink);
+  background: transparent;
+  border-radius: 999px;
+  padding: 0.55rem 0.9rem;
+}
+
+.reply {
+  font-family: Palatino, "Iowan Old Style", Georgia, serif;
+  font-size: clamp(1.8rem, 5vw, 3rem);
+  line-height: 1.2;
+  letter-spacing: -0.03em;
+  margin: 1.5rem 0;
+  min-height: 7rem;
+}
+
+.phase { color: var(--quiet); margin: 0; text-transform: uppercase; letter-spacing: 0.12em; font-size: 0.75rem; }
+
+.choices { display: grid; grid-template-columns: 1fr; gap: 0.8rem; }
+
+@media (min-width: 700px) {
+  .choices { grid-template-columns: 1fr 1fr; }
+}
+
+.choice {
+  border-radius: 1.2rem;
+  text-align: left;
+  padding: 1.2rem;
+  background: var(--paper);
+  min-height: 8rem;
+}
+
+.choice strong { display: block; font-size: 1.6rem; font-family: Palatino, Georgia, serif; }
+.choice span { color: var(--quiet); }
+
+.composer {
+  margin-top: auto;
+  padding-bottom: max(1rem, env(safe-area-inset-bottom));
+}
+
+textarea {
+  width: 100%;
+  min-height: 5.5rem;
+  border: 1px solid var(--line);
+  background: var(--paper);
+  border-radius: 1rem;
+  padding: 0.9rem 1rem;
+  resize: vertical;
+}
+
+.hold {
+  width: 100%;
+  margin-top: 0.7rem;
+  min-height: 4.2rem;
+  border-radius: 1.2rem;
+  background: var(--ink);
+  color: #f7f4ee;
+  font-size: 1.25rem;
+}
+
+.hold:disabled { opacity: 0.6; }
+
+.erp {
+  display: grid;
+  grid-template-columns: 14rem 1fr;
+  background: #f4f0e8;
+}
+
+.erp nav {
+  background: #241f1a;
+  color: #f4f0e8;
+  padding: 1.2rem 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  min-height: 100dvh;
+}
+
+.erp nav p { margin: 0 0 1rem; font-family: Palatino, Georgia, serif; font-size: 1.5rem; }
+
+.erp nav button, .erp nav a {
+  color: #f4f0e8;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  border-radius: 0.6rem;
+  padding: 0.7rem 0.6rem;
+}
+
+.erp nav button.active { background: #3a332c; }
+
+.sheet { padding: 1.2rem 1.2rem 3rem; min-width: 0; }
+
+.figures {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.8rem;
+  margin: 1rem 0 1.4rem;
+}
+
+.figure {
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 1rem;
+  padding: 1rem;
+}
+
+.figure b {
+  display: block;
+  font-family: Palatino, Georgia, serif;
+  font-size: clamp(1.4rem, 3vw, 2rem);
+  font-variant-numeric: tabular-nums;
+}
+
+.figure span { color: var(--quiet); font-size: 0.85rem; }
+
+.due b { color: var(--rust); }
+
+table { width: 100%; border-collapse: collapse; }
+
+th, td {
+  text-align: left;
+  padding: 0.7rem 0.4rem;
+  border-bottom: 1px solid var(--line);
+  font-variant-numeric: tabular-nums;
+  vertical-align: top;
+}
+
+th { color: var(--quiet); font-weight: 500; font-size: 0.8rem; letter-spacing: 0.04em; text-transform: uppercase; }
+
+.num { text-align: right; }
+
+.scroll { overflow-x: auto; }
+
+.row-button {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  text-align: left;
+  text-decoration: underline;
+  text-underline-offset: 0.2rem;
+}
+
+.history { list-style: none; padding: 0; }
+.history li { padding: 0.55rem 0; border-bottom: 1px solid var(--line); }
+
+@media (max-width: 860px) {
+  .erp { grid-template-columns: 1fr; }
+  .erp nav { min-height: 0; flex-direction: row; flex-wrap: wrap; align-items: center; }
+  .erp nav p { width: 100%; margin-bottom: 0.2rem; }
+  .figures { grid-template-columns: 1fr; }
+}

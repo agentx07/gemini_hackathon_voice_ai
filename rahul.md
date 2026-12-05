@@ -1,5 +1,17 @@
 # Rahul — voice agent
 
+Local stack is created. GitHub push is waiting for Vaibhav’s new account. You work on the voice files below. He works on the database files. You meet at `check_refill` and `commit_order`.
+
+## Your tasks
+
+- [x] Shop page for laptop, phone, and iPad, with Books and Desk links
+- [x] Phase machine and the two yeses, with a text stand-in so the flow runs before Gemini
+- [ ] Replace `understand.py` with Gemini audio in `gemini.py`
+- [ ] Send the real mic clip on finger-up
+- [ ] Speak the reply with a Hindi or Tamil voice when the phone has one
+- [ ] Unclear yes stays in the same phase
+- [ ] Switch `BOOKS_MODE=db` only after his pull request is on main
+
 You own the ears, the mouth, and the conversation. Vaibhav owns the warehouse, the money, and the database. You call his functions. You do not write stock, GST, journals, or payment terms yourself.
 
 Read this whole file before writing code. Vaibhav has the same shared rules in `vaibhav.md`.
@@ -47,39 +59,26 @@ Neither of you edits the other person's files. If the contract below is wrong, m
 
 ```powershell
 cd "C:\Users\Rahul Rajesh Shah\OD-McK\Documents\gemini hackathon"
-python -m venv .venv
+copy .env.example .env
 .\.venv\Scripts\Activate.ps1
-pip install fastapi uvicorn google-genai pydantic python-multipart
+pip install -r apps/api/requirements.txt
 cd apps\web
-npm create vite@latest . -- --template react-ts
 npm install
-copy ..\..\env.example .env
 ```
 
-Put the real key in `.env`. Never commit `.env`. `BOOKS_MODE=mock` until Vaibhav's first merge, then set `BOOKS_MODE=db`.
+Put the real key in the root `.env`. Never commit `.env`. `BOOKS_MODE=mock` until Vaibhav's first merge, then set `BOOKS_MODE=db`.
 
 `GEMINI_MODEL` stays a fast Flash model. If the key rejects the name, change only that variable.
 
 ## Git
 
-Do not send your password or a token in chat.
+Paused on purpose. Vaibhav is creating a new GitHub account. That account will own the repository. Do not create a McKinsey repo. Do not push this folder anywhere until he sends the new username and the repo URL.
 
-This PC has git, and it does not yet have your GitHub name. There is no GitHub remote yet, and GitHub CLI is not installed. Local branches can exist here. Vaibhav cannot see them until you create a GitHub repo and push.
+The folder is already a local git repo, with `main`, `rahul/voice-agent`, and `vaibhav/warehouse-books`. There is no remote. The first commit picked up `rahul_rajesh_shah@external.mckinsey.com` only because git had no email set. We rewrite that author before the first push to the new account.
 
-You do this once, yourself:
+When the new account exists, send the repo URL. Still do not send a password.
 
-```powershell
-git config --global user.name "Rahul Rajesh Shah"
-git config --global user.email "THE_EMAIL_ON_YOUR_GITHUB_ACCOUNT"
-```
-
-Then on github.com:
-
-1. New private repository. Name it `gemini-hackathon`. Do not add a README there. We already have the first commit locally.
-2. Settings, Collaborators, invite Vaibhav with his GitHub username.
-3. Tell me the repo URL, `https://github.com/YOUR_USER/gemini-hackathon.git`, and Vaibhav's GitHub username. I still do not need a password.
-
-Push, after the remote exists:
+Push, after that remote exists:
 
 ```powershell
 git remote add origin https://github.com/YOUR_USER/gemini-hackathon.git

@@ -1,9 +1,30 @@
+# Secrets. .env.example is the only env file that belongs in git.
 .env
-.venv
+.env.local
+.env.*.local
+!.env.example
+
+# Python
+.venv/
+venv/
 __pycache__/
-*.pyc
+*.py[cod]
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+
+# Node
 node_modules/
 dist/
-.DS_Store
+*.tsbuildinfo
+
+# Local data and editors
 pgdata/
+*.log
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

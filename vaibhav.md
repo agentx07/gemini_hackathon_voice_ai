@@ -1,5 +1,19 @@
 # Vaibhav — warehouse, books, and database
 
+Local stack is created. GitHub push is waiting until the new account you are creating exists. Schema and seed are already in `apps/api/sql/`. The voice side calls your two functions through a mock until you replace that mock.
+
+## Your tasks
+
+- [x] Docker Compose Postgres
+- [x] `schema.sql` and `seed.sql` for the star schema, GST, terms, and the Anna Nagar debt
+- [ ] `docker compose up -d`, then load the SQL
+- [ ] Implement `check_refill` in `fulfillment.py` against Postgres
+- [ ] Implement `commit_order` in `orders.py` as one transaction
+- [ ] Credit block, COD 2% discount, and the 10 kg to 20 kg update on the same order
+- [ ] `record_payment` and mark delivered
+- [ ] Point `erp_read.py` at Postgres so `/erp` shows the same accounts, orders, journal, and history
+- [ ] Manager page: PIN, vendor review, payment, delivered
+
 You own stock, vendors, GST, payment terms, credit limits, the order write, and payments. Rahul owns the microphone, Gemini, and the shop conversation. He calls three functions. You implement those functions. You do not call Gemini and you do not parse audio.
 
 Read this whole file before writing code. Rahul has the same shared rules in `rahul.md`.
@@ -30,11 +44,13 @@ You create and edit only these:
 - `apps/api/app/fulfillment.py` — `check_refill`
 - `apps/api/app/orders.py` — `commit_order` and cancel of an open order
 - `apps/api/app/payments.py` — record a payment
+- `apps/api/app/erp_read.py` — accounts, orders, journal, and history from Postgres
 - `apps/web/src/manager/` — PIN, reviews, record payment, mark delivered
+- `apps/web/src/erp/` — the books screens. They already call `GET /v1/erp`. You keep that response shape and fill it from the database
 
 Rahul owns `gemini.py`, `prompt.py`, `phases.py`, `turns.py`, and `apps/web/src/shop/`.
 
-`docker-compose.yml` and `env.example` are already on main. Both of you run them. If the database port or the password must change, change `docker-compose.yml` and `env.example` together and tell Rahul.
+`docker-compose.yml` and `.env.example` are in the repo. Both of you copy `.env.example` to `.env`. `.env` is gitignored. If the database port or the password must change, change `docker-compose.yml` and `.env.example` together and tell Rahul.
 
 Do not edit his files. If the JSON below is wrong, message him, change `rahul.md` and `vaibhav.md` in one commit, and both pull.
 
@@ -48,26 +64,26 @@ Do not edit his files. If the JSON below is wrong, message him, change `rahul.md
 You do not need a Gemini key.
 
 ```powershell
-git clone https://github.com/RAHUL_USER/gemini-hackathon.git
+git clone https://github.com/NEW_ACCOUNT/gemini-hackathon.git
 cd gemini-hackathon
 git checkout vaibhav/warehouse-books
 docker compose up -d
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-pip install fastapi uvicorn psycopg[binary] pydantic bcrypt
-copy env.example .env
+pip install -r apps/api/requirements.txt
+copy .env.example .env
 ```
 
 Set `BOOKS_MODE=db` in your `.env`. Leave `GEMINI_API_KEY` empty.
 
-Your git name, once, on your own PC:
+Your git name, once, on your own PC. Use the email on the new GitHub account:
 
 ```powershell
 git config --global user.name "Vaibhav"
-git config --global user.email "THE_EMAIL_ON_YOUR_GITHUB_ACCOUNT"
+git config --global user.email "THE_EMAIL_ON_THE_NEW_GITHUB_ACCOUNT"
 ```
 
-Rahul creates the GitHub repo and adds you as a collaborator. You do not send him a password. You accept the invite, then clone. When you push, GitHub asks you to sign in in the browser.
+You are creating that new GitHub account. It will own the repo. Do not use a McKinsey org. After the account exists, create an empty private repo named `gemini-hackathon` with no README, then tell Rahul the URL. He pushes the local project. You accept the collaborator invite and clone. You do not send a password.
 
 Your branch is `vaibhav/warehouse-books`. His is `rahul/voice-agent`. You do not commit on `main` and you do not commit on his branch.
 
@@ -237,7 +253,13 @@ Shop responses from Rahul's poll must not include vendor cost. Your manager GET 
 
 ## Your build order
 
-1. `docker compose up -d`, schema, seed, and a SQL script you can re-run.
+1. Load the database. From the project folder:
+
+```powershell
+docker compose up -d
+Get-Content apps\api\sql\schema.sql -Raw | docker compose exec -T postgres psql -U refill -d refill
+Get-Content apps\api\sql\seed.sql -Raw | docker compose exec -T postgres psql -U refill -d refill
+```
 2. `check_refill` for T Nagar rice, 10 kg, 1 day. Expect total 928.20 and COD.
 3. A NET14 shop that is under the limit. Expect total 945 and due date confirm plus 14.
 4. Anna Nagar seed. Expect `credit_limit` and no money object.
