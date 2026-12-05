@@ -11,7 +11,8 @@ from .fulfillment import check_refill
 from .logging_config import log_event
 from .orders import cancel_open, commit_order
 from .phases import can_check, can_commit
-from .understand import classify, read_slots
+from .say import line, when_phrase
+from .understand import classify, detect_language, read_slots
 
 logger = logging.getLogger("app.turns")
 IDLE = timedelta(minutes=settings.session_idle_minutes)
@@ -43,6 +44,7 @@ def take_turn(token: str, text: str, client_turn_id: str, confirm_on: date | Non
         log_event(logger, "turn.replay", shop_code=state["shop_code"], client_turn_id=client_turn_id)
         return state["turns"][client_turn_id]
     state["last_active"] = _now()
+    state["language"] = detect_language(text, state.get("language", "en"))
     kind = classify(text)
     before = state["phase"]
     log_event(
@@ -81,12 +83,12 @@ def take_audio_turn(token: str, audio: bytes, mime_type: str, client_turn_id: st
         raise
     except GeminiHeardError as exc:
         log_event(logger, "turn.unheard", shop_code=state["shop_code"], code=exc.code)
-        reply = _reply(state, "I didn't catch that. Hold the button and say it again.")
+        reply = _reply(state, line(state.get("language", "en"), "unheard"))
         state["turns"][client_turn_id] = reply
         return reply
     except Exception:
         logger.exception("gemini.failed")
-        reply = _reply(state, "I didn't catch that. Hold the button and say it again.")
+        reply = _reply(state, line(state.get("language", "en"), "unheard"))
         state["turns"][client_turn_id] = reply
         return reply
 
@@ -95,7 +97,7 @@ def take_audio_turn(token: str, audio: bytes, mime_type: str, client_turn_id: st
     log_event(logger, "turn.audio", shop_code=state["shop_code"], phase=before, kind=heard.kind, language=heard.language, transcript=heard.transcript)
     day = confirm_on or date.today()
     if heard.kind == "unclear":
-        reply = _reply(state, "I didn't catch that. Hold the button and say it again.")
+        reply = _reply(state, line(state["language"], "unheard"))
     elif heard.kind in ("yes", "no"):
         reply = _apply(state, heard.kind, heard.transcript, client_turn_id, day)
     else:
@@ -115,14 +117,19 @@ def _merge_slots(current: Slots, heard: Heard) -> Slots:
 
 
 def _apply(state: dict, kind: str, text: str, client_turn_id: str, confirm_on: date) -> dict:
+    if kind == "unclear":
+        return _reply(state, line(state.get("language", "en"), "unclear"))
+
     if kind == "no":
+        language = state.get("language", "en")
         cancel_open(state["shop_code"], state["order_code"])
         kept = state["shop_code"]
         fresh = _fresh(kept)
         fresh["token"] = state["token"]
+        fresh["language"] = language
         state.clear()
         state.update(fresh)
-        return _reply(state, "Cancelled. Nothing was sent.")
+        return _reply(state, line(language, "cancel"))
 
     if kind == "yes":
         return _yes(state, client_turn_id, confirm_on)
@@ -137,21 +144,44 @@ def _fill_slots(state: dict, slots: Slots, client_turn_id: str, confirm_on: date
     gaps = state["slots"].missing()
     if gaps:
         state["phase"] = "collecting"
-        return _reply(state, _ask(gaps[0]))
+        _remember(state, "ask")
+        return _reply(state, line(state.get("language", "en"), _ask_key(gaps[0])))
 
     if state["order_code"] and state["phase"] == "placed" and state["slots"].qty != previous_qty:
         state["phase"] = "awaiting_amend_yes"
+        state["money"] = None
+        state["payment"] = None
+        _remember(state, "amend", previous_qty=previous_qty)
         return _reply(
             state,
-            f"Change {state['order_code']} from {previous_qty:g} {state['slots'].unit} to {state['slots'].qty:g} {state['slots'].unit}? The payment term stays.",
+            line(
+                state.get("language", "en"),
+                "amend",
+                order=state["order_code"],
+                previous=previous_qty,
+                qty=state["slots"].qty,
+                unit=state["slots"].unit,
+            ),
         )
 
     state["phase"] = "awaiting_summary_yes"
+    state["money"] = None
+    state["payment"] = None
     shop = "Anna Nagar" if state["shop_code"] == "anna-nagar" else "T Nagar"
     slot = state["slots"]
+    language = state.get("language", "en")
+    _remember(state, "summary")
     return _reply(
         state,
-        f"{slot.qty:g} {slot.unit} {slot.product_text}, in {slot.days} day, to {shop}. Is that right?",
+        line(
+            language,
+            "summary",
+            qty=slot.qty,
+            unit=slot.unit,
+            product=slot.product_text,
+            when=when_phrase(language, slot.days or 1),
+            shop=shop,
+        ),
     )
 
 
@@ -162,47 +192,93 @@ def _yes(state: dict, client_turn_id: str, confirm_on: date) -> dict:
         if not result.ok:
             if result.reason == "credit_limit" and result.say:
                 state["phase"] = "collecting"
+                state["money"] = None
+                state["payment"] = None
+                _remember(state, "blocked", balance=result.say["balance"], limit=result.say["limit"])
                 return _reply(
                     state,
-                    f"This shop owes Rs {result.say['balance']:g}. The limit is Rs {result.say['limit']:g}. I cannot place this refill.",
+                    line(
+                        state.get("language", "en"),
+                        "credit",
+                        balance=result.say["balance"],
+                        limit=result.say["limit"],
+                    ),
                 )
+            if result.reason == "needs_manager":
+                state["phase"] = "needs_manager"
+                _remember(state, "manager")
+                return _reply(state, line(state.get("language", "en"), "manager"))
             state["phase"] = "placed" if state["order_code"] else "collecting"
-            return _reply(state, "We cannot do that quantity by that date. The open order stays as it was.")
+            _remember(state, "cannot")
+            return _reply(state, line(state.get("language", "en"), "cannot"))
         state["phase"] = result.phase
         state["quote_id"] = result.quote_id
         money = result.money
         payment = result.payment
         assert money and payment
+        state["money"] = money.model_dump()
+        state["payment"] = payment.model_dump()
+        _remember(state, "quote")
         return _reply(
             state,
-            f"Total Rs {money.total:.2f}. {payment.term_code}. Due {payment.due_date}. Place this refill?",
+            line(
+                state.get("language", "en"),
+                "quote",
+                total=money.total,
+                term=payment.term_code,
+                due=payment.due_date,
+            ),
         )
 
     if can_commit(phase):
         result = commit_order(state["shop_code"], state["quote_id"], client_turn_id)
         if not result.ok or result.order_code is None:
-            return _reply(state, "I could not save that. The order was not written.")
+            return _reply(state, line(state.get("language", "en"), "save_failed"))
         state["order_code"] = result.order_code
         state["phase"] = "placed"
         if result.action == "update":
+            _remember(
+                state,
+                "updated",
+                version=result.version,
+                difference=result.difference,
+                previous_total=result.previous_total,
+            )
             return _reply(
                 state,
-                f"{result.order_code} is now version {result.version}. New total Rs {result.total:.2f}. Difference Rs {result.difference:.2f}. Term {result.term_code}. Due {result.due_date}.",
+                line(
+                    state.get("language", "en"),
+                    "updated",
+                    order=result.order_code,
+                    version=result.version,
+                    total=result.total,
+                    difference=result.difference,
+                    term=result.term_code,
+                    due=result.due_date,
+                ),
             )
+        _remember(state, "placed", version=result.version)
         return _reply(
             state,
-            f"Order {result.order_code}. Total Rs {result.total:.2f}. {result.term_code}. Due {result.due_date}.",
+            line(
+                state.get("language", "en"),
+                "placed",
+                order=result.order_code,
+                total=result.total,
+                term=result.term_code,
+                due=result.due_date,
+            ),
         )
 
-    return _reply(state, "Say the product, the quantity, and whether you need it in 1, 2, or 4 days.")
+    return _reply(state, line(state.get("language", "en"), "need_slots"))
 
 
-def _ask(gap: str) -> str:
+def _ask_key(gap: str) -> str:
     if gap == "product":
-        return "Which product? Rice, dal, oil, or soap?"
+        return "ask_product"
     if gap == "qty" or gap == "unit":
-        return "How many kg, litres, or pieces?"
-    return "In 1, 2, or 4 days?"
+        return "ask_qty"
+    return "ask_days"
 
 
 def _fresh(shop_code: str) -> dict:
@@ -215,6 +291,9 @@ def _fresh(shop_code: str) -> dict:
         "order_code": None,
         "language": "en",
         "transcript": "",
+        "money": None,
+        "payment": None,
+        "card": None,
         "last_active": _now(),
         "turns": {},
     }
@@ -238,6 +317,26 @@ def _public(state: dict) -> dict:
     }
 
 
+def _remember(state: dict, kind: str, **extra: object) -> None:
+    slot = state["slots"]
+    state["card"] = {
+        "kind": kind,
+        "product": slot.product_text,
+        "qty": slot.qty,
+        "unit": slot.unit,
+        "days": slot.days,
+        "money": state.get("money"),
+        "payment": state.get("payment"),
+        "order_code": state.get("order_code"),
+        "version": extra.get("version"),
+        "difference": extra.get("difference"),
+        "previous_total": extra.get("previous_total"),
+        "previous_qty": extra.get("previous_qty"),
+        "balance": extra.get("balance"),
+        "limit": extra.get("limit"),
+    }
+
+
 def _reply(state: dict, text: str) -> dict:
     return {
         "reply_text": text,
@@ -246,6 +345,7 @@ def _reply(state: dict, text: str) -> dict:
         "shop_code": state["shop_code"],
         "language": state.get("language", "en"),
         "transcript": state.get("transcript", ""),
+        "card": state.get("card"),
     }
 
 

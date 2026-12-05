@@ -1,0 +1,16 @@
+FROM node:26-bookworm-slim AS web
+WORKDIR /web
+COPY apps/web/package.json apps/web/package-lock.json* ./
+RUN npm install
+COPY apps/web/ ./
+RUN npm run build
+
+FROM python:3.12-slim
+WORKDIR /app
+COPY apps/api/requirements.txt /app/requirements.txt
+RUN pip install --no-cache-dir -r /app/requirements.txt
+COPY apps/api /app/apps/api
+COPY --from=web /web/dist /app/apps/web/dist
+ENV PYTHONUNBUFFERED=1
+EXPOSE 8000
+CMD ["python", "-m", "uvicorn", "app.main:app", "--app-dir", "apps/api", "--host", "0.0.0.0", "--port", "8000"]

@@ -1,11 +1,13 @@
 import logging
 import time
 from datetime import date
+from pathlib import Path
 from uuid import uuid4
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import turns
@@ -142,3 +144,31 @@ async def turn_audio(
         raise HTTPException(status_code=401, detail="Tap the shop again") from None
     except TimeoutError:
         raise HTTPException(status_code=401, detail="Idle for 30 minutes. Tap the shop again") from None
+
+
+DIST = Path(__file__).resolve().parents[2] / "web" / "dist"
+
+
+def _mount_site() -> None:
+    if not (DIST / "index.html").is_file():
+        return
+    assets = DIST / "assets"
+    if assets.is_dir():
+        app.mount("/assets", StaticFiles(directory=assets), name="assets")
+
+    @app.get("/")
+    def home():
+        return FileResponse(DIST / "index.html")
+
+    @app.get("/{full_path:path}")
+    def site(full_path: str):
+        if full_path == "health" or full_path.startswith("v1/"):
+            raise HTTPException(status_code=404, detail="Not found")
+        candidate = (DIST / full_path).resolve()
+        root = DIST.resolve()
+        if candidate.is_file() and (candidate == root or root in candidate.parents):
+            return FileResponse(candidate)
+        return FileResponse(DIST / "index.html")
+
+
+_mount_site()

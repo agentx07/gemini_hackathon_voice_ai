@@ -22,6 +22,7 @@ dist/
 *.tsbuildinfo
 
 # Local data and editors
+.tools/
 pgdata/
 *.log
 .DS_Store

@@ -43,7 +43,22 @@ def classify(text: str) -> str:
         return "no"
     if any(word in lowered for word in YES_WORDS):
         return "yes"
-    return "slots"
+    return "unclear"
+
+
+def detect_language(text: str, current: str = "en") -> str:
+    if re.search(r"[\u0B80-\u0BFF]", text):
+        return "ta"
+    if re.search(r"[\u0900-\u097F]", text):
+        return "hi"
+    lowered = text.strip().lower()
+    if any(word in lowered for word in ("venum", "vendum", "arisi", "naalai", "naalaikku", "seri", "aama")):
+        return "ta"
+    if any(word in lowered for word in ("mujhe", "chahiye", "haan", "nahi", "nahin", "kar do", "kal", "theek", "chawal")):
+        return "hi"
+    if any(word in lowered for word in ("want", "need", "confirm", "yes", "please", "within", "days", "rice", "order")):
+        return "en"
+    return current if current in ("en", "hi", "ta") else "en"
 
 
 def read_slots(text: str, current: Slots) -> Slots:
@@ -64,7 +79,7 @@ def read_slots(text: str, current: Slots) -> Slots:
         if bare and any(word in lowered for word in ("kg", "kilo", "litre", "liter", "piece", "make it", "kar do")):
             qty = float(bare.group(1))
     days = current.days
-    if any(word in lowered for word in ("kal", "tomorrow", "naalai", "naalaikku")):
+    if any(word in lowered for word in ("kal", "tomorrow", "naalai", "naalaikku", "நாளை", "நாளைக்கு")):
         days = 1
     day_match = re.search(r"\b([124])\s*day", lowered)
     if day_match:

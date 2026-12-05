@@ -23,10 +23,15 @@ def test_anna_nagar_is_blocked_before_a_price_yes():
     token = client.post("/v1/sessions", json={"shop_code": "anna-nagar"}).json()["token"]
     summary = say(token, "Mujhe 10 kg rice kal tak chahiye", "a1")
     assert summary["phase"] == "awaiting_summary_yes"
+    assert summary["language"] == "hi"
+    assert "Sahi hai?" in summary["reply_text"]
+    assert "945" not in summary["reply_text"]
     blocked = say(token, "haan", "a2")
     assert blocked["phase"] == "collecting"
+    assert blocked["language"] == "hi"
     assert "19500" in blocked["reply_text"]
     assert "20000" in blocked["reply_text"]
+    assert "928" not in blocked["reply_text"]
 
 
 def test_t_nagar_cod_then_update_same_order():
@@ -41,6 +46,10 @@ def test_t_nagar_cod_then_update_same_order():
     placed = say(token, "confirm", "t3")
     assert placed["phase"] == "placed"
     assert placed["order_code"] == "ORD-1025"
+    assert "thank you" in placed["reply_text"].lower()
+    assert placed["card"]["kind"] == "placed"
+    assert placed["card"]["money"]["total"] == 928.2
+    assert placed["card"]["payment"]["term_code"] == "COD"
     again = say(token, "confirm", "t3")
     assert again["order_code"] == "ORD-1025"
     change = say(token, "20 kg kar do", "t4")
@@ -61,6 +70,29 @@ def test_same_breath_correction_does_not_check_early():
     assert "928.20" not in heard["reply_text"]
 
 
+def test_unclear_yes_stays_on_the_quote():
+    token = client.post("/v1/sessions", json={"shop_code": "t-nagar"}).json()["token"]
+    say(token, "I want 10 kg rice within 2 days", "u1")
+    quote = say(token, "confirm", "u2")
+    assert quote["phase"] == "quoted"
+    stuck = say(token, "maybe", "u3")
+    assert stuck["phase"] == "quoted"
+    assert stuck["order_code"] is None
+    assert "928.20" not in stuck["reply_text"]
+    placed = say(token, "confirm", "u4")
+    assert placed["phase"] == "placed"
+    assert placed["order_code"] is not None
+
+
+def test_tamil_summary_uses_tamil():
+    token = client.post("/v1/sessions", json={"shop_code": "t-nagar"}).json()["token"]
+    summary = say(token, "10 kg அரிசி நாளைக்கு", "ta1")
+    assert summary["phase"] == "awaiting_summary_yes"
+    assert summary["language"] == "ta"
+    assert "Sariya?" in summary["reply_text"]
+    assert "928.20" not in summary["reply_text"]
+
+
 def test_erp_shows_accounts_orders_and_journal():
     body = client.get("/v1/erp").json()
     assert any(row["account_code"] == "AR" and row["balance"] > 0 for row in body["accounts"])
@@ -76,5 +108,7 @@ if __name__ == "__main__":
     test_anna_nagar_is_blocked_before_a_price_yes()
     test_t_nagar_cod_then_update_same_order()
     test_same_breath_correction_does_not_check_early()
+    test_unclear_yes_stays_on_the_quote()
+    test_tamil_summary_uses_tamil()
     test_erp_shows_accounts_orders_and_journal()
     print("flow ok", date.today().isoformat())
