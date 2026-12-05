@@ -67,6 +67,8 @@ CREATE TABLE fact_order (
   due_date_key integer NOT NULL REFERENCES dim_date (date_key),
   status text NOT NULL CHECK (status IN ('placed', 'awaiting_payment', 'closed', 'cancelled')),
   version integer NOT NULL,
+  delivery_date_key integer NOT NULL REFERENCES dim_date (date_key),
+  sla_days integer NOT NULL CHECK (sla_days IN (1, 2, 4)),
   source text NOT NULL CHECK (source IN ('warehouse', 'vendor')),
   vendor_key smallint REFERENCES dim_vendor (vendor_key)
 );
@@ -104,6 +106,7 @@ CREATE TABLE fact_journal (
   order_code text,
   debit numeric(14, 2) NOT NULL DEFAULT 0,
   credit numeric(14, 2) NOT NULL DEFAULT 0,
+  memo text NOT NULL DEFAULT '',
   CHECK ((debit > 0 AND credit = 0) OR (credit > 0 AND debit = 0))
 );
 
@@ -170,8 +173,37 @@ CREATE TABLE fact_manager_review (
   decision text CHECK (decision IN ('approve', 'reject'))
 );
 
+-- Idempotency: the same client_turn_id returns the stored result, never a second order.
 CREATE TABLE turn_log (
   client_turn_id text PRIMARY KEY,
   order_code text,
+  result jsonb NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now()
 );
+
+-- Quotes from check_refill. commit_order posts exactly this quote.
+CREATE TABLE quote (
+  quote_id text PRIMARY KEY,
+  shop_key smallint NOT NULL REFERENCES dim_shop (shop_key),
+  product_key smallint NOT NULL REFERENCES dim_product (product_key),
+  qty numeric(14, 3) NOT NULL,
+  days integer NOT NULL CHECK (days IN (1, 2, 4)),
+  term_key smallint NOT NULL REFERENCES dim_payment_term (term_key),
+  order_code text,
+  base_version integer,
+  source text NOT NULL CHECK (source IN ('warehouse', 'vendor')),
+  vendor_key smallint REFERENCES dim_vendor (vendor_key),
+  delivery_date_key integer NOT NULL REFERENCES dim_date (date_key),
+  due_date_key integer NOT NULL REFERENCES dim_date (date_key),
+  goods_ex_gst numeric(14, 2) NOT NULL,
+  discount numeric(14, 2) NOT NULL,
+  delivery_ex_gst numeric(14, 2) NOT NULL,
+  cgst numeric(14, 2) NOT NULL,
+  sgst numeric(14, 2) NOT NULL,
+  total numeric(14, 2) NOT NULL,
+  landed_cost numeric(14, 2),
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE SEQUENCE order_code_seq START 1025;
+CREATE SEQUENCE journal_seq START 1;

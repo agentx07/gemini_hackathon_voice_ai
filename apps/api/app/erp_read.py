@@ -5,7 +5,7 @@ from .config import settings
 
 def books() -> dict:
     if settings.books_mode == "db":
-        raise NotImplementedError("Vaibhav: read fact_order, fact_journal, and fact_order_event from Postgres.")
+        return _books_db()
     from . import books_mock
 
     accounts = _accounts(books_mock.JOURNAL)
@@ -19,6 +19,84 @@ def books() -> dict:
         "journal": list(books_mock.JOURNAL),
         "events": list(books_mock.EVENTS),
     }
+
+
+def _books_db() -> dict:
+    from .db import connect
+
+    with connect() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            select j.journal_id, j.line_no, a.code as account_code, a.account_name,
+                   s.shop_code, s.shop_name, j.order_code, j.debit, j.credit, j.memo
+            from fact_journal j
+            join dim_account a on a.account_key = j.account_key
+            left join dim_shop s on s.shop_key = j.shop_key
+            order by j.journal_line_id
+            """
+        )
+        journal = [
+            {**row, "debit": float(row["debit"]), "credit": float(row["credit"])} for row in cur.fetchall()
+        ]
+        cur.execute(
+            """
+            select o.order_code, s.shop_code, s.shop_name, p.product_name, l.qty, p.unit,
+                   o.sla_days as days, o.status, o.version, t.code as term_code,
+                   d.full_date as due_date, l.unit_price_ex_gst, l.discount, l.delivery_ex_gst,
+                   l.cgst, l.sgst, l.line_total
+            from fact_order o
+            join dim_shop s on s.shop_key = o.shop_key
+            join dim_payment_term t on t.term_key = o.term_key
+            join dim_date d on d.date_key = o.due_date_key
+            join fact_order_line l on l.order_code = o.order_code
+            join dim_product p on p.product_key = l.product_key
+            order by o.order_code
+            """
+        )
+        orders = []
+        for row in cur.fetchall():
+            goods = float(row["unit_price_ex_gst"]) * float(row["qty"])
+            orders.append(
+                _order_row(
+                    {
+                        "order_code": row["order_code"],
+                        "shop_code": row["shop_code"],
+                        "shop_name": row["shop_name"],
+                        "product_name": row["product_name"],
+                        "qty": float(row["qty"]),
+                        "unit": row["unit"],
+                        "days": row["days"],
+                        "status": row["status"],
+                        "version": row["version"],
+                        "term_code": row["term_code"],
+                        "due_date": row["due_date"].isoformat(),
+                        "total": float(row["line_total"]),
+                        "money": {
+                            "goods_ex_gst": round(goods, 2),
+                            "discount": float(row["discount"]),
+                            "delivery_ex_gst": float(row["delivery_ex_gst"]),
+                            "cgst": float(row["cgst"]),
+                            "sgst": float(row["sgst"]),
+                        },
+                    }
+                )
+            )
+        cur.execute(
+            "select order_code, version, event_type, before_state, after_state "
+            "from fact_order_event order by event_id"
+        )
+        events = [
+            {
+                "order_code": row["order_code"],
+                "version": row["version"],
+                "event_type": row["event_type"],
+                "before_total": (row["before_state"] or {}).get("total"),
+                "after_total": (row["after_state"] or {}).get("total"),
+            }
+            for row in cur.fetchall()
+        ]
+    return {"accounts": _accounts(journal), "orders": orders, "journal": journal, "events": events}
 
 
 def _order_row(order: dict) -> dict:
