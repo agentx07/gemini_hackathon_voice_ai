@@ -16,7 +16,8 @@ INSERT INTO dim_payment_term (term_key, code, due_days, discount_pct, kind) VALU
 
 INSERT INTO dim_shop (shop_key, shop_code, shop_name, zone, address, gstin, credit_limit, payment_term_key) VALUES
   (1, 'anna-nagar', 'Anna Nagar', 'chennai-central', 'Anna Nagar, Chennai', '33AAAAA0000A1Z1', 20000, 4),
-  (2, 't-nagar', 'T Nagar', 'chennai-central', 'T Nagar, Chennai', '33BBBBB0000B1Z2', 5000, 1);
+  (2, 't-nagar', 'T Nagar', 'chennai-central', 'T Nagar, Chennai', '33BBBBB0000B1Z2', 5000, 1),
+  (3, 'kilpauk', 'Kilpauk', 'chennai-central', 'Kilpauk, Chennai', '33CCCCC0000C1Z3', 20000, 4);
 
 INSERT INTO dim_product (product_key, sku, product_name, unit, price_ex_gst, cost_ex_gst, gst_rate) VALUES
   (1, 'RICE', 'Rice', 'kg', 80, 60, 0.05),
@@ -66,6 +67,6 @@ INSERT INTO budgets (product_key, max_landed_cost_per_unit) VALUES
   (1, 70), (2, 60), (3, 170), (4, 18);
 
 -- Old unpaid invoice so Anna Nagar is over the limit for a normal rice refill.
-INSERT INTO fact_journal (journal_id, line_no, date_key, account_key, shop_key, order_code, debit, credit) VALUES
-  ('J-OLD', 1, 20261201, 2, 1, NULL, 19500, 0),
-  ('J-OLD', 2, 20261201, 4, 1, NULL, 0, 19500);
+INSERT INTO fact_journal (journal_id, line_no, date_key, account_key, shop_key, order_code, debit, credit, memo) VALUES
+  ('J-OLD', 1, 20261201, 2, 1, NULL, 19500, 0, 'Opening unpaid invoice'),
+  ('J-OLD', 2, 20261201, 4, 1, NULL, 0, 19500, 'Opening unpaid invoice');
