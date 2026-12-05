@@ -107,16 +107,6 @@ def create_session(body: SessionIn):
         raise HTTPException(status_code=404, detail="Unknown shop") from None
 
 
-@app.post("/v1/sessions/resume")
-def resume(token: str):
-    try:
-        return turns.resume_session(token)
-    except KeyError:
-        raise HTTPException(status_code=401, detail="Tap the shop again") from None
-    except TimeoutError:
-        raise HTTPException(status_code=401, detail="Idle for 30 minutes. Tap the shop again") from None
-
-
 @app.get("/v1/sessions/current")
 def current(token: str):
     try:

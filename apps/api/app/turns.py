@@ -32,12 +32,6 @@ def open_session(shop_code: str) -> dict:
     return {"token": token, "shop_code": shop_code, "phase": "collecting"}
 
 
-def resume_session(token: str) -> dict:
-    state = _live(token)
-    state["last_active"] = _now()
-    return _public(state)
-
-
 def current_session(token: str) -> dict:
     return _public(_live(token))
 
