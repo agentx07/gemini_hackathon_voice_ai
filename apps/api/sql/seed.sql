@@ -17,7 +17,9 @@ INSERT INTO dim_payment_term (term_key, code, due_days, discount_pct, kind) VALU
 INSERT INTO dim_shop (shop_key, shop_code, shop_name, zone, address, gstin, credit_limit, payment_term_key) VALUES
   (1, 'anna-nagar', 'Anna Nagar', 'chennai-central', 'Anna Nagar, Chennai', '33AAAAA0000A1Z1', 20000, 4),
   (2, 't-nagar', 'T Nagar', 'chennai-central', 'T Nagar, Chennai', '33BBBBB0000B1Z2', 5000, 1),
-  (3, 'kilpauk', 'Kilpauk', 'chennai-central', 'Kilpauk, Chennai', '33CCCCC0000C1Z3', 20000, 4);
+  (3, 'kilpauk', 'Kilpauk', 'chennai-central', 'Kilpauk, Chennai', '33CCCCC0000C1Z3', 20000, 4),
+  (4, 'adyar', 'Adyar', 'chennai-central', 'Adyar, Chennai', '33DDDDD0000D1Z4', 20000, 4),
+  (5, 'velachery', 'Velachery', 'chennai-central', 'Velachery, Chennai', '33EEEEE0000E1Z5', 5000, 1);
 
 INSERT INTO dim_product (product_key, sku, product_name, unit, price_ex_gst, cost_ex_gst, gst_rate) VALUES
   (1, 'RICE', 'Rice', 'kg', 80, 60, 0.05),
@@ -31,7 +33,7 @@ INSERT INTO dim_product_alias (alias, product_key) VALUES
   ('oil', 3),
   ('soap', 4);
 
-INSERT INTO dim_warehouse (warehouse_key, warehouse_name) VALUES (1, 'Chennai warehouse');
+INSERT INTO dim_warehouse (warehouse_key, warehouse_name) VALUES (1, 'Mandi House');
 
 INSERT INTO dim_vendor (vendor_key, vendor_name, approved) VALUES
   (1, 'Full Supply Co', true),
@@ -70,3 +72,5 @@ INSERT INTO budgets (product_key, max_landed_cost_per_unit) VALUES
 INSERT INTO fact_journal (journal_id, line_no, date_key, account_key, shop_key, order_code, debit, credit, memo) VALUES
   ('J-OLD', 1, 20261201, 2, 1, NULL, 19500, 0, 'Opening unpaid invoice'),
   ('J-OLD', 2, 20261201, 4, 1, NULL, 0, 19500, 'Opening unpaid invoice');
+
+-- Sign-in people are not seeded here. Add each person in the database after the tables exist.

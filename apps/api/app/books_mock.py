@@ -4,6 +4,7 @@ Anna Nagar is NET14 and already owes 19500 against a 20000 limit.
 T Nagar is cash on delivery with 2% off goods.
 """
 
+import threading
 from datetime import date, timedelta
 
 from .contract import CheckResult, Money, OrderResult, Payment, Slots, Summary
@@ -35,6 +36,24 @@ SHOPS = {
         "discount_pct": 0.0,
         "balance": 0.0,
         "limit": 20000.0,
+    },
+    "adyar": {
+        "name": "Adyar",
+        "term_code": "NET14",
+        "due_days": 14,
+        "kind": "credit",
+        "discount_pct": 0.0,
+        "balance": 0.0,
+        "limit": 20000.0,
+    },
+    "velachery": {
+        "name": "Velachery",
+        "term_code": "COD",
+        "due_days": 0,
+        "kind": "cod",
+        "discount_pct": 0.02,
+        "balance": 0.0,
+        "limit": 5000.0,
     },
 }
 
@@ -78,7 +97,23 @@ JOURNAL: list[dict] = [
 ]
 TURN_IDS: dict[str, OrderResult] = {}
 NEXT_ORDER = 1025
+_BOOKS = threading.Lock()
 NEXT_JOURNAL = 1
+
+
+def add_shop(shop_code: str, shop_name: str, gstin: str) -> None:
+    """A new shop starts as cash on delivery with no credit. The practice shops stay as they are."""
+    with _BOOKS:
+        SHOPS[shop_code] = {
+            "name": shop_name,
+            "gstin": gstin,
+            "term_code": "COD",
+            "due_days": 0,
+            "kind": "cod",
+            "discount_pct": 0.02,
+            "balance": 0.0,
+            "limit": 0.0,
+        }
 
 
 def _order_lines(slots: Slots):
@@ -110,6 +145,11 @@ def _money(shop: dict, lines) -> Money:
 
 
 def check_refill(shop_code: str, slots: Slots, active_order_code: str | None, confirm_on: date) -> CheckResult:
+    with _BOOKS:
+        return _check_refill(shop_code, slots, active_order_code, confirm_on)
+
+
+def _check_refill(shop_code: str, slots: Slots, active_order_code: str | None, confirm_on: date) -> CheckResult:
     shop = SHOPS[shop_code]
     lines = _order_lines(slots)
     if slots.days is None or not lines:
@@ -164,12 +204,19 @@ def check_refill(shop_code: str, slots: Slots, active_order_code: str | None, co
 
 
 def commit_order(shop_code: str, quote_id: str, client_turn_id: str) -> OrderResult:
+    with _BOOKS:
+        return _commit_order(shop_code, quote_id, client_turn_id)
+
+
+def _commit_order(shop_code: str, quote_id: str, client_turn_id: str) -> OrderResult:
     global NEXT_ORDER
     if client_turn_id in TURN_IDS:
         return TURN_IDS[client_turn_id]
     quote = QUOTES.get(quote_id)
     if quote is None or quote["shop_code"] != shop_code:
         return OrderResult(ok=False, reason="missing_slot")
+    if quote.get("used"):
+        return OrderResult(ok=False, reason="cannot_deliver")
     money = quote["money"]
     payment = quote["payment"]
     slots = quote["slots"]
@@ -204,6 +251,8 @@ def commit_order(shop_code: str, quote_id: str, client_turn_id: str) -> OrderRes
             }
         )
         _post_difference(active, shop_code, summary["shop_name"], previous_money, money, previous_slots, slots)
+        if payment["term_code"] == "COD":
+            _post_receipt(active, shop_code, summary["shop_name"], round(money["total"] - previous_total, 2))
         result = OrderResult(
             ok=True,
             order_code=active,
@@ -245,6 +294,8 @@ def commit_order(shop_code: str, quote_id: str, client_turn_id: str) -> OrderRes
             }
         )
         _post_sale(code, shop_code, summary["shop_name"], money, slots)
+        if payment["term_code"] == "COD":
+            _post_receipt(code, shop_code, summary["shop_name"], money["total"])
         result = OrderResult(
             ok=True,
             order_code=code,
@@ -254,6 +305,7 @@ def commit_order(shop_code: str, quote_id: str, client_turn_id: str) -> OrderRes
             due_date=payment["due_date"],
             term_code=payment["term_code"],
         )
+    quote["used"] = True
     TURN_IDS[client_turn_id] = result
     return result
 
@@ -261,6 +313,22 @@ def commit_order(shop_code: str, quote_id: str, client_turn_id: str) -> OrderRes
 def _cogs(slots: dict) -> float:
     rows = slots.get("lines") or [{"product_text": slots["product_text"], "qty": slots["qty"]}]
     return round(sum(COSTS[row["product_text"]] * row["qty"] for row in rows), 2)
+
+
+def _post_receipt(order_code: str, shop_code: str, shop_name: str, amount: float) -> None:
+    """Cash collected on a COD order. Debit cash, credit the receivable the invoice opened."""
+    if not amount:
+        return
+    _append_journal(
+        order_code,
+        shop_code,
+        shop_name,
+        "Receipt",
+        [
+            ("CASH", "Cash", amount, 0),
+            ("AR", "Accounts receivable", 0, amount),
+        ],
+    )
 
 
 def _post_sale(order_code: str, shop_code: str, shop_name: str, money: dict, slots: dict) -> None:
@@ -329,6 +397,11 @@ def _append_journal(order_code: str, shop_code: str, shop_name: str, memo: str, 
 
 
 def cancel_open(order_code: str | None) -> OrderResult:
+    with _BOOKS:
+        return _cancel_open(order_code)
+
+
+def _cancel_open(order_code: str | None) -> OrderResult:
     if order_code and order_code in ORDERS:
         ORDERS[order_code]["status"] = "cancelled"
         return OrderResult(ok=True, order_code=order_code, action="cancel")

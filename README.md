@@ -2,25 +2,30 @@
 
 A shopkeeper refills the shop from the warehouse by voice. The person who buys at the counter is not in this system.
 
-There are two logins. The shop till and the manager books do not open each other.
+There are two logins. The shop till and the manager books do not open each other. A person signs in with a username and password. The shop name is not the password. Passwords are stored only as Argon2id hashes.
+
+One account can be signed in once. A second sign-in while the first is still open is refused. Logging out, or 30 minutes with nothing happening, frees the account. Two different people at the same shop can both be signed in. Meena and Leela are both Anna Nagar.
 
 ## Open these
 
 Shop till: [http://localhost:5173/](http://localhost:5173/)
 
-Type one shop code, then hold the button and talk.
-
-| Shop | Code |
-|---|---|
-| Anna Nagar | `anna-nagar` |
-| T Nagar | `t-nagar` |
-| Kilpauk | `kilpauk` |
+| Person | Username | Lands in |
+|---|---|---|
+| Meena | `meena` | Anna Nagar |
+| Leela | `leela` | Anna Nagar |
+| Karthik | `karthik` | T Nagar |
+| Divya | `divya` | Kilpauk |
+| Rahul Shah | `rahul` | Adyar |
+| Vaibhav Shenoy | `vaibhav` | Velachery |
 
 Manager books: [http://localhost:5173/erp](http://localhost:5173/erp)
 
-Type the manager code exactly: `desk-4821`
+Arun (`arun`) opens the books. Passwords are not in this repo. On this laptop they stay in `apps/api/local_accounts.json`, which git does not take.
 
-The header says **Chennai warehouse**. Overview, Orders, Journal, and Accounts are on that screen. A shop code does not open it.
+The header says **Mandi House**. That is the warehouse for shops across India. The practice shops on this laptop are in Chennai. Overview, Orders, Journal, and Accounts are on that screen.
+
+The till lists orders already written for that shop. A refill that has not been confirmed yet is not on that list.
 
 On a phone or iPad on the same Wi-Fi, use `http://<laptop-ip>:5173` for the till and `http://<laptop-ip>:5173/erp` for the manager.
 
@@ -38,7 +43,7 @@ Anna Nagar already owes against its limit, so a normal rice refill there is refu
 
 `BOOKS_MODE=mock` is the default. The manager page then shows the stand-in books in memory, plus any refill placed while this API process is running. Those numbers are not read from Postgres.
 
-Set `BOOKS_MODE=db` in `.env` and restart the API when the page should read the database. The database comes from `docker compose up -d` and `apps/api/sql`.
+Set `BOOKS_MODE=db` in `.env` and restart the API when the page should read the database. The database comes from `docker compose up -d` and `apps/api/sql`. On a database created before sign-in, apply `apps/api/sql/002_login.sql` once. That script creates the account tables and does not insert people. Add each person in the database after that. A deploy does not copy passwords into Supabase.
 
 ## Run
 

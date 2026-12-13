@@ -173,6 +173,31 @@ CREATE TABLE fact_manager_review (
   decision text CHECK (decision IN ('approve', 'reject'))
 );
 
+-- One order conversation. The text lives in conversation_message and is deleted after 30 days.
+-- fact_order is the book and is not deleted with the transcript. Audio is not stored.
+CREATE TABLE conversation (
+  conversation_id text PRIMARY KEY,
+  shop_key smallint NOT NULL REFERENCES dim_shop (shop_key),
+  order_code text REFERENCES fact_order (order_code),
+  started_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX conversation_order ON conversation (order_code);
+
+CREATE TABLE conversation_message (
+  message_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  conversation_id text NOT NULL REFERENCES conversation (conversation_id),
+  shop_key smallint NOT NULL REFERENCES dim_shop (shop_key),
+  role text NOT NULL CHECK (role IN ('shop', 'warehouse')),
+  body text NOT NULL,
+  language text NOT NULL DEFAULT 'en',
+  phase text NOT NULL DEFAULT '',
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX conversation_message_thread ON conversation_message (conversation_id, message_id);
+CREATE INDEX conversation_message_shop_time ON conversation_message (shop_key, created_at);
+
 -- Idempotency: the same client_turn_id returns the stored result, never a second order.
 CREATE TABLE turn_log (
   client_turn_id text PRIMARY KEY,
@@ -202,6 +227,55 @@ CREATE TABLE quote (
   sgst numeric(14, 2) NOT NULL,
   total numeric(14, 2) NOT NULL,
   landed_cost numeric(14, 2),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  consumed_at timestamptz
+);
+
+-- People who can sign in. shop_code stays on the shop. It is not a password.
+CREATE TABLE app_user (
+  user_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  username text NOT NULL UNIQUE,
+  password_hash text NOT NULL,
+  role text NOT NULL CHECK (role IN ('shop', 'manager')),
+  shop_key smallint REFERENCES dim_shop (shop_key),
+  display_name text NOT NULL,
+  email text,
+  active boolean NOT NULL DEFAULT true,
+  failed_attempts integer NOT NULL DEFAULT 0,
+  locked_until timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CHECK (
+    (role = 'shop' AND shop_key IS NOT NULL)
+    OR (role = 'manager' AND shop_key IS NULL)
+  )
+);
+
+-- One live row per account. Logout deletes it. The browser holds the raw token; this stores only a hash.
+CREATE TABLE app_session (
+  session_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  token_hash text NOT NULL UNIQUE,
+  user_id bigint NOT NULL REFERENCES app_user (user_id),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  last_seen_at timestamptz NOT NULL DEFAULT now(),
+  expires_at timestamptz NOT NULL
+);
+
+-- A sign-up sits here until the 6-digit code is entered. Nothing is copied to app_user before that.
+CREATE TABLE pending_signup (
+  pending_id text PRIMARY KEY,
+  username text NOT NULL,
+  password_hash text NOT NULL,
+  email text NOT NULL,
+  display_name text NOT NULL,
+  shop_name text NOT NULL,
+  shop_code text NOT NULL,
+  gstin text NOT NULL,
+  street text NOT NULL,
+  state_name text NOT NULL,
+  area text NOT NULL,
+  code_hash text NOT NULL,
+  attempts integer NOT NULL DEFAULT 0,
+  expires_at timestamptz NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now()
 );
 

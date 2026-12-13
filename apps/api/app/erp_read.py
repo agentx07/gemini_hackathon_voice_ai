@@ -15,8 +15,94 @@ def warehouse_name() -> str:
                 if row and row["warehouse_name"]:
                     return row["warehouse_name"]
         except Exception:
-            return "Chennai warehouse"
-    return "Chennai warehouse"
+            return "Mandi House"
+    return "Mandi House"
+
+
+def shop_history(shop_code: str) -> dict:
+    """Orders already written for this shop. An unconfirmed refill is not on the list."""
+    from . import chat
+
+    if settings.books_mode == "db":
+        orders = _history_db(shop_code)
+    else:
+        orders = _history_mock(shop_code)
+    spoken = chat.for_shop(shop_code)
+    for row in orders:
+        row["chat"] = spoken.get(row["order_code"], [])
+    return {"orders": orders, "chat_days": chat.KEEP_DAYS}
+
+
+def _history_mock(shop_code: str) -> list:
+    from . import books_mock
+
+    orders = []
+    for order in books_mock.ORDERS.values():
+        if order.get("shop_code") != shop_code:
+            continue
+        slots = order.get("slots") or {}
+        raw = slots.get("lines") or []
+        if raw:
+            lines = [
+                {"product": item.get("product_text") or item.get("product") or "", "qty": item.get("qty"), "unit": item.get("unit") or ""}
+                for item in raw
+            ]
+        else:
+            lines = [{"product": order.get("product_name") or "", "qty": order.get("qty"), "unit": order.get("unit") or ""}]
+        orders.append(
+            {
+                "order_code": order["order_code"],
+                "status": order.get("status"),
+                "version": order.get("version"),
+                "total": order.get("total"),
+                "due_date": order.get("due_date"),
+                "term_code": order.get("term_code"),
+                "lines": lines,
+            }
+        )
+    orders.sort(key=lambda row: row["order_code"], reverse=True)
+    return orders
+
+
+def _history_db(shop_code: str) -> list:
+    from .db import connect
+
+    with connect() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            select o.order_code, o.status, o.version, t.code as term_code, d.full_date as due_date,
+                   p.product_name, l.qty, p.unit, l.line_total
+            from fact_order o
+            join dim_shop s on s.shop_key = o.shop_key
+            join dim_payment_term t on t.term_key = o.term_key
+            join dim_date d on d.date_key = o.due_date_key
+            join fact_order_line l on l.order_code = o.order_code
+            join dim_product p on p.product_key = l.product_key
+            where s.shop_code = %s
+            order by o.order_code desc, p.product_name
+            """,
+            (shop_code,),
+        )
+        grouped: dict[str, dict] = {}
+        for row in cur.fetchall():
+            item = grouped.get(row["order_code"])
+            if item is None:
+                item = {
+                    "order_code": row["order_code"],
+                    "status": row["status"],
+                    "version": row["version"],
+                    "total": 0.0,
+                    "due_date": row["due_date"].isoformat(),
+                    "term_code": row["term_code"],
+                    "lines": [],
+                }
+                grouped[row["order_code"]] = item
+            item["lines"].append(
+                {"product": row["product_name"], "qty": float(row["qty"]), "unit": row["unit"]}
+            )
+            item["total"] = round(item["total"] + float(row["line_total"]), 2)
+        return list(grouped.values())
 
 
 def books() -> dict:
