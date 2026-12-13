@@ -4,13 +4,13 @@ from datetime import date
 from pathlib import Path
 from uuid import uuid4
 
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import turns, voice
+from . import live, turns, voice
 from .config import settings
 from .gemini import GeminiNotConfigured
 from .erp_read import books
@@ -164,6 +164,73 @@ def speak(body: SpeakIn):
     if not audio:
         raise HTTPException(status_code=422, detail="Nothing to say")
     return Response(content=audio, media_type="audio/mpeg")
+
+
+@app.post("/v1/speak/stream")
+def speak_stream(body: SpeakIn):
+    """Raw 16-bit mono PCM at 24 kHz, sent as Gemini makes it. The browser plays it while it arrives."""
+    try:
+        turns.current_session(body.token)
+    except KeyError:
+        raise HTTPException(status_code=401, detail="Tap the shop again") from None
+    except TimeoutError:
+        raise HTTPException(status_code=401, detail="Idle for 30 minutes. Tap the shop again") from None
+    if not voice.gemini_voice_available() and not voice.is_cached(body.text, body.language):
+        raise HTTPException(status_code=503, detail="Gemini voice is busy")  # the browser then uses /v1/speak
+    pieces = voice.stream_pcm(body.text, body.language)
+    try:
+        first = next(pieces)
+    except StopIteration:
+        raise HTTPException(status_code=422, detail="Nothing to say") from None
+    except Exception:
+        logger.exception("voice.stream_failed")
+        raise HTTPException(status_code=502, detail="Voice failed") from None
+
+    def body_iter():
+        yield first
+        try:
+            yield from pieces
+        except Exception:
+            logger.exception("voice.stream_cut")
+
+    return StreamingResponse(
+        body_iter(),
+        media_type="application/octet-stream",
+        headers={"X-Sample-Rate": str(voice.SAMPLE_RATE), "Cache-Control": "no-store"},
+    )
+
+
+@app.websocket("/v1/live")
+async def live_voice(ws: WebSocket, token: str):
+    await live.serve(ws, token)
+
+
+@app.get("/v1/chat")
+def my_chat(token: str):
+    try:
+        return {"messages": turns.chat_for(token)}
+    except KeyError:
+        raise HTTPException(status_code=401, detail="Tap the shop again") from None
+    except TimeoutError:
+        raise HTTPException(status_code=401, detail="Idle for 30 minutes. Tap the shop again") from None
+
+
+@app.get("/v1/chat/manager")
+def manager_chat(token: str, shop_code: str | None = None, order_code: str | None = None, limit: int = 200):
+    try:
+        return {"messages": turns.chat_for_manager(token, shop_code, order_code, limit)}
+    except KeyError:
+        raise HTTPException(status_code=401, detail="Manager code required") from None
+
+
+@app.on_event("startup")
+def warm_up() -> None:
+    import threading
+
+    from .gemini import warm_up as warm_gemini
+
+    threading.Thread(target=warm_gemini, daemon=True).start()
+    threading.Thread(target=voice.prewarm, daemon=True).start()
 
 
 @app.post("/v1/turns/audio")

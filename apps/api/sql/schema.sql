@@ -181,6 +181,24 @@ CREATE TABLE turn_log (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 
+-- Everything said at the till and every reply, for the shop and the manager.
+-- text is in the language spoken. text_en is the English line shown in brackets.
+CREATE TABLE conversation_turn (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  session_id text NOT NULL,
+  shop_code text NOT NULL,
+  order_code text,
+  role text NOT NULL CHECK (role IN ('shopkeeper', 'agent')),
+  text text NOT NULL,
+  text_en text NOT NULL DEFAULT '',
+  language text NOT NULL DEFAULT 'en',
+  phase text,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX conversation_turn_session ON conversation_turn (session_id, id);
+CREATE INDEX conversation_turn_shop ON conversation_turn (shop_code, id DESC);
+CREATE INDEX conversation_turn_order ON conversation_turn (order_code) WHERE order_code IS NOT NULL;
+
 -- Quotes from check_refill. commit_order posts exactly this quote.
 CREATE TABLE quote (
   quote_id text PRIMARY KEY,

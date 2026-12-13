@@ -56,7 +56,30 @@ type Books = {
   events: EventRow[];
 };
 
-type View = "books" | "orders" | "journal" | "accounts";
+type View = "books" | "orders" | "journal" | "accounts" | "chats";
+
+type ChatLine = {
+  role: "shopkeeper" | "agent";
+  text: string;
+  text_en: string;
+  language: string;
+  shop_code: string;
+  order_code: string | null;
+  at: string;
+};
+
+function withEnglish(text: string, english: string, language: string) {
+  const en = (english ?? "").trim();
+  if (!en || language === "en" || en.toLowerCase() === text.trim().toLowerCase()) return text;
+  return `${text} (${en})`;
+}
+
+const SHOP_FILTER = [
+  { code: "", label: "All shops" },
+  { code: "anna-nagar", label: "Anna Nagar" },
+  { code: "t-nagar", label: "T Nagar" },
+  { code: "kilpauk", label: "Kilpauk" },
+];
 
 const rupee = new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 2 });
 
@@ -77,9 +100,26 @@ export function ErpScreen() {
   const [view, setView] = useState<View>("books");
   const [selected, setSelected] = useState<string | null>(null);
 
+  const [chats, setChats] = useState<ChatLine[]>([]);
+  const [chatShop, setChatShop] = useState("");
+
   useEffect(() => {
     document.title = warehouse;
   }, [warehouse]);
+
+  useEffect(() => {
+    if (!token || !ready || view !== "chats") return;
+    const load = () =>
+      fetch(`/v1/chat/manager?token=${token}&limit=300${chatShop ? `&shop_code=${chatShop}` : ""}`)
+        .then((response) => (response.ok ? response.json() : null))
+        .then((body) => {
+          if (body?.messages) setChats(body.messages as ChatLine[]);
+        })
+        .catch(() => undefined);
+    void load();
+    const timer = window.setInterval(load, 5000);
+    return () => window.clearInterval(timer);
+  }, [token, ready, view, chatShop]);
 
   useEffect(() => {
     const saved = localStorage.getItem(KEY);
@@ -214,6 +254,7 @@ export function ErpScreen() {
               ["orders", "Orders"],
               ["journal", "Journal"],
               ["accounts", "Accounts"],
+              ["chats", "Chats"],
             ] as const
           ).map(([id, label]) => (
             <button key={id} type="button" className={view === id ? "on" : ""} onClick={() => setView(id)}>
@@ -327,6 +368,33 @@ export function ErpScreen() {
               </tbody>
             </table>
           </div>
+        )}
+        {view === "chats" && (
+          <>
+            <select value={chatShop} onChange={(event) => setChatShop(event.target.value)} aria-label="Shop">
+              {SHOP_FILTER.map((item) => (
+                <option key={item.code} value={item.code}>
+                  {item.label}
+                </option>
+              ))}
+            </select>
+            {chats.length === 0 && (
+              <section className="card speak">
+                <h2>No conversation yet.</h2>
+              </section>
+            )}
+            <section className="card chat" aria-label="Conversations">
+              {chats.map((line, index) => (
+                <p className={`bubble ${line.role}`} key={`${line.at}-${index}`}>
+                  <span className="who">
+                    {line.role === "agent" ? "Warehouse" : "Shop"} · {line.shop_code}
+                    {line.order_code ? ` · ${line.order_code}` : ""} · {new Date(line.at).toLocaleTimeString("en-IN")}
+                  </span>
+                  {withEnglish(line.text, line.text_en, line.language)}
+                </p>
+              ))}
+            </section>
+          </>
         )}
         {books && view === "accounts" && (
           <div className="scroll">

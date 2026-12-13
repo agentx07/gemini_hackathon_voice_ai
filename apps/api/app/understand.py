@@ -9,6 +9,7 @@ import re
 from .contract import Slots
 
 YES_WORDS = (
+    "हाँ", "हां", "जी हाँ", "जी हां", "ठीक है", "सही है", "सही", "ठीक", "ओके", "ಹೌದು", "అవును", "ஆமாம்", "ஆமா", "சரி", "ശരി", "બરાબર", "হ্যাঁ", "ਹਾਂ", "ହଁ", "جی ہاں", "ہاں",
     "yes",
     "yeah",
     "yep",
@@ -66,6 +67,7 @@ YES_WORDS = (
     "ठिक",
 )
 NO_WORDS = (
+    "नहीं", "नही", "ಇಲ್ಲ", "లేదు", "இல்லை", "ഇല്ല", "ਨਹੀਂ", "نہیں",
     "no",
     "nahi",
     "nahin",
@@ -307,7 +309,7 @@ _CUES = (
     ("pa", ("chahidi", "mainu")),
     ("or", ("chaula", "darkar")),
     ("ne", ("chahinchha", "chamal", "चामल")),
-    ("hi", ("mujhe", "chahiye", "nahi", "nahin", "kar do", "chawal", "din mein", "suniye", "kal")),
+    ("hi", ("mujhe", "chahiye", "chaiye", "nahi", "nahin", "kar do", "chawal", "din mein", "din me", "do din", "char din", "ek din", "teen din", "suniye", "kal", "bhejo", "bhej do", "kitne")),
     ("en", ("want", "need", "within")),
 )
 _UNIQUE_SCRIPTS = (
@@ -454,10 +456,20 @@ def detect_language(text: str, current: str = "en") -> str:
     return current
 
 
+PRODUCT_INDEX = {word.lower(): canonical for word, canonical in PRODUCTS}
+_SPLIT = re.compile(r"[\s,.;:!?।|/()\-]+")
+
+
 def canonical_product(name: str) -> str | None:
+    """Word to rice/dal/oil/soap. A hash lookup first; the list scan only runs for odd compound words."""
     cleaned = (name or "").strip().lower()
-    if cleaned in ("rice", "dal", "oil", "soap"):
-        return cleaned
+    hit = PRODUCT_INDEX.get(cleaned)
+    if hit:
+        return hit
+    for token in _SPLIT.split(cleaned):
+        hit = PRODUCT_INDEX.get(token)
+        if hit:
+            return hit
     for word, canonical in PRODUCTS:
         if _has_token(cleaned, word):
             return canonical
@@ -465,16 +477,69 @@ def canonical_product(name: str) -> str | None:
 
 
 def language_from_clip(transcript: str, model_language: str, session_language: str = "en") -> str:
+    """The language of THIS clip. The session language is used only for a lone yes/no/repeat word.
+
+    The old code fell back to the session language whenever the model said "en" and no cue matched,
+    so one Kannada turn made every later Romanised Hindi clip reply in Kannada.
+    """
     session_language = normalize_language(session_language, "en")
-    model_language = normalize_language(model_language, session_language)
-    family = _script(transcript or "")
+    model_language = normalize_language(model_language, "en")
+    text = transcript or ""
+    lowered = text.strip().lower()
+    family = _script(text)
     if family and family not in ("deva", "beng", "arab"):
-        return family
-    hint = session_language if model_language == "en" and session_language != "en" else model_language
-    detected = detect_language(transcript or "", hint)
-    if model_language != "en" and family is None:
-        return model_language
-    return detected
+        return family  # Gujarati, Kannada, Tamil, ... each have their own script
+    if family:  # Devanagari, Bengali and Arabic scripts are shared by several languages
+        if model_language != "en":
+            return detect_language(text, model_language)  # the model heard Hindi, Marathi, Bengali, Urdu, ...
+        # The model heard English but wrote it in Devanagari ("in two days" as "इन टू डेज़"). Believe the ears,
+        # unless it is a lone yes/no word, which keeps the conversation's language.
+        if not _orderish(lowered) and (
+            _contains(lowered, YES_WORDS) or _contains(lowered, NO_WORDS) or _contains(lowered, REPEAT_WORDS)
+        ):
+            return detect_language(text, session_language)
+        return "en"
+    if model_language != "en":
+        return model_language  # Latin letters but the model heard another language (Romanised Hindi, etc.)
+    cue = _lexical(lowered)
+    if cue:
+        return cue
+    if not _orderish(lowered) and (
+        _contains(lowered, YES_WORDS) or _contains(lowered, NO_WORDS) or _contains(lowered, REPEAT_WORDS)
+    ):
+        # A lone "haan" or "yes". Keep the conversation's language unless the word belongs to another one.
+        owners = [code for code, words in ACKS if _contains(lowered, words)]
+        if not owners or session_language in owners:
+            return session_language
+        return owners[0]
+    return "en"
+
+
+# Spoken day counts. Only 1, 2 and 4 days exist. "be" and "do" are common English words,
+# so a number word counts only when it sits right next to a day word.
+NUMBER_WORDS = {
+    **dict.fromkeys(("ek", "ondu", "ondhu", "onnu", "oru", "okati", "oka", "one", "एक", "ಒಂದು", "ஒன்று", "ஒரு", "ఒకటి", "ఒక", "ഒന്ന്", "ഒരു", "એક", "এক", "ਇੱਕ", "ଏକ", "ایک"), 1),
+    **dict.fromkeys(("do", "don", "be", "eradu", "rendu", "randu", "irandu", "two", "दो", "दोन", "ಎರಡು", "இரண்டு", "ரெண்டு", "రెండు", "രണ്ട്", "બે", "দুই", "ਦੋ", "ଦୁଇ", "دو"), 2),
+    **dict.fromkeys(("char", "chaar", "chara", "nalku", "naalku", "nalugu", "naangu", "naalu", "nalu", "four", "चार", "ಚಾರ್", "ನಾಲ್ಕು", "நான்கு", "நாலு", "నాలుగు", "നാല്", "ચાર", "চার", "ਚਾਰ", "ଚାରି", "چار"), 4),
+}
+_DAY_PREFIXES = (
+    "din", "dina", "divas", "divasa", "divasam", "naal", "roju", "day", "dinam", "दिन", "दिवस", "ದಿನ", "நாள்", "நாளில்", "రోజు", "ദിവസ", "દિવસ", "দিন", "ਦਿਨ", "ଦିନ", "دن",
+)
+_WORD_SPLIT = re.compile(r"[\s,.;:!?।|/()\-]+")
+
+
+def days_from_words(text: str) -> int | None:
+    """1, 2 or 4 from "ondu dina", "char din me", "एक दिन में", "in one day". None if there is none."""
+    tokens = [token for token in _WORD_SPLIT.split((text or "").strip().lower()) if token]
+    for index, token in enumerate(tokens):
+        if not token.startswith(_DAY_PREFIXES):
+            continue
+        for near in (tokens[index - 1] if index else None, tokens[index + 1] if index + 1 < len(tokens) else None):
+            if near and near in NUMBER_WORDS:
+                return NUMBER_WORDS[near]
+            if near in ("1", "2", "4"):
+                return int(near)
+    return None
 
 
 def read_slots(text: str, current: Slots) -> Slots:
@@ -492,6 +557,10 @@ def read_slots(text: str, current: Slots) -> Slots:
             days = int(day_match.group(1))  # type: ignore[assignment]
         elif re.search(r"(?<!\w)ek(?!\w)", lowered) and re.search(rf"(?<!\w)(?:{DAY_UNIT})(?!\w)", lowered):
             days = 1
+        else:
+            spoken = days_from_words(lowered)
+            if spoken:
+                days = spoken  # type: ignore[assignment]
     note = current.note
     noted = re.search(r"\b(?:note|pack|please|also)\b[:,\s]+(.+)$", text.strip(), re.IGNORECASE)
     if noted and not re.search(r"\d", noted.group(1)):

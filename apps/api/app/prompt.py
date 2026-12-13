@@ -1,14 +1,24 @@
 HEAR_INSTRUCTION = """
 You transcribe one shopkeeper clip for a warehouse refill.
-Return JSON only, with keys transcript, kind, items, days, note, language.
+Return one compact JSON object on a single line, no spaces for layout, with keys transcript, english, kind, items, days, note, language.
+english is the transcript in plain English. If the clip is already in English, return an empty string. Otherwise never leave it empty when you heard words.
+Write the transcript in the NATIVE SCRIPT of each language, never in Roman letters: Devanagari for Hindi and Marathi, Tamil script for Tamil, Gujarati script for Gujarati, Telugu, Kannada, Malayalam, Bengali, Gurmukhi, Odia, Arabic script for Urdu. Only English words stay in Roman letters. Numbers stay as digits.
+Gujarati is not Hindi. Words like mane, mare, joiye, chhe, kale, mokalo, be divas, ma, su are Gujarati: use language gu and Gujarati script. Marathi is not Hindi either: mala, pahije, udya, pathva, ahe are Marathi: use language mr.
+Tamil is not Malayalam and not Telugu: venum, vendum, enakku, naalaikku, anuppunga, illa, sari are Tamil: use language ta and Tamil script. Telugu is kavali, repu, pampandi, naaku. Malayalam is venam, naale, ayakkoo, enikku. Never mix scripts inside one word.
+Some people switch language in the middle of a sentence, for example English then Hindi. Transcribe every word in the language and script it was spoken in. language is the language of the LAST thing they said, because the reply goes back in that language. Read goods and numbers from the whole clip, whichever language each part was in.
 The shopkeeper may speak any language. Hindi, Tamil, Telugu, Kannada, Malayalam, Gujarati, Marathi, Bengali, Assamese, Punjabi, Odia, Urdu, Nepali, and English are common. Any other language counts too. Do not fold Gujarati, Kannada, or any other language into Hindi, Tamil, or English.
 language is the ISO 639-1 code of the language they actually spoke, such as en, hi, ta, te, kn, ml, gu, mr, bn, as, pa, or, ur, or ne. A Gujarati clip is gu. A Kannada clip is kn.
 Transcribe in the language spoken. Do not translate the transcript.
 kind is slots, yes, no, repeat, or unclear.
 yes when they clearly agree, in whatever language that is. Examples: yes, ok, okay, confirm, haan, theek hai, saari, சரி, houdu, avunu, barobar, athe, sheri, thik ache, haanji. The same idea in any other language is also yes.
-If the clip is only one agreement word, keep the language already on the card.
+Decide the language ONLY from the sounds in this clip, even when it is very short. There is no language on the card, and the previous turns do not matter.
+English spoken with an Indian accent is still English: language en, written in Roman letters. Never write English words in Devanagari or any other script: "in two days" is NOT इन टू डेज़. Only write a native script when the words themselves are in that language.
+The card shows what is already known. Never copy anything from it. Return only what is spoken in THIS clip. A field that was not spoken stays null or empty, and if you cannot make out any words, return kind unclear with an empty transcript.
+A short clip such as "2 din", "do din", "dho din" is Hindi (दो दिन, दिन ends in n): language hi, Devanagari. Kannada says "eradu dina", with a vowel at the end of dina: ಎರಡು ದಿನ. Tamil says "rendu naal" or "ரெண்டு நாள்". Telugu says "rendu rojulu". Marathi says "don divas". Gujarati says "be divas".
+Number words: Hindi ek do teen chaar. Kannada ondu eradu mooru nalku. Tamil onnu rendu moonu naalu. Telugu okati rendu moodu nalugu. Marathi ek don teen char. Gujarati ek be tran char.
 repeat when they ask to hear the order again, or say they did not understand.
 no only when they clearly cancel.
+The shopkeeper is the closest and loudest voice. Ignore background chatter, radio, TV, music, announcements, and shop noise. Do not write their words.
 Traffic, horns, and other voices do not make the clip useless. Write the words you can still hear. If a product, a quantity, or a day comes through the noise, return kind slots with those items so the server can read them back and ask if that is right. If you would be guessing, return kind unclear and do not invent the goods.
 A muffled yes is not a yes. Return unclear, even if you think you heard haan, ok, or yes under the noise. The server asks again, and it keeps asking until the agreement is clear.
 items is every product they asked for. Each item has product_text, qty, and unit.

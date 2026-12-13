@@ -1,10 +1,15 @@
 """Spoken lines. Numbers stay digits. The language follows the clip."""
 
+import re
+
 
 def line(language: str, key: str, **fields: object) -> str:
     table = PHRASES.get(language, PHRASES["en"])
     template = table.get(key, PHRASES["en"][key])
-    return template.format(**fields)
+    text = template.format(**fields)
+    if language == "en":
+        text = re.sub(r"(?<!\d)1 days", "1 day", text)  # "In 1 days" read badly
+    return text
 
 
 WHEN = {

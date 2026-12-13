@@ -17,7 +17,19 @@ class Settings(BaseSettings):
     )
 
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-3.5-flash-lite"
+    # Listening. Measured on 9 mixed and short clips (Tamil, Telugu, Marathi, Gujarati, Hindi, Kannada) x2, with the
+    # number-word and language safety nets on: 3.8-flash and 3.7-flash got every day and language right (2.5 s and
+    # 2.2 s). 3.6-flash (1.85 s) and 3.5-flash (1.65 s) dropped the day on the Gujarati clip. 3.5-flash-lite is worse.
+    gemini_model: str = "gemini-3.7-flash"
+    gemini_thinking_budget: int = 0  # models that reject a thinking budget are retried without it
+    # Gemini speaks the reply. "edge" keeps the old Microsoft voice as the only voice.
+    gemini_tts_model: str = "gemini-3.8-flash-lite-tts"
+    # Chosen by scoring Kore, Puck, Zephyr, Aoede, Leda, Sulafat on en/hi/ta/gu (see the notes in the PR).
+    gemini_tts_voice: str = "Leda"
+    # Hands-free live voice. gemini-3.8-live listed for this key but did not speak after a tool call.
+    gemini_live_model: str = "gemini-3.1-flash-live-preview"
+    tts_engine: str = "gemini"
+    gemini_tts_rpm: int = 8  # stay under the key's per-minute cap (10 on Tier 1)
     database_url: str = "postgresql://refill:refill@localhost:5432/refill"
     books_mode: str = "mock"
     log_level: str = "INFO"

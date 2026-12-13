@@ -1,11 +1,13 @@
 """One shop turn. Gemini will replace the text parser. The phase rules stay."""
 
+import hashlib
 import hmac
 import logging
 import re
 from datetime import date, datetime, timedelta, timezone
 from uuid import uuid4
 
+from . import chat
 from .config import settings
 from .erp_read import warehouse_name
 from .contract import Slots
@@ -15,7 +17,7 @@ from .logging_config import log_event
 from .orders import cancel_open, commit_order
 from .phases import can_check, can_commit
 from .say import arrive_label, line, spoken_items, spoken_unit
-from .understand import CANON_UNIT, canonical_product, classify, detect_language, language_from_clip, read_slots
+from .understand import CANON_UNIT, canonical_product, classify, days_from_words, detect_language, language_from_clip, read_slots
 
 logger = logging.getLogger("app.turns")
 IDLE = timedelta(minutes=settings.session_idle_minutes)
@@ -94,8 +96,11 @@ def take_turn(token: str, text: str, client_turn_id: str, confirm_on: date | Non
         client_turn_id=client_turn_id,
         text=text,
     )
+    state["transcript"] = text
+    state["transcript_en"] = ""
     reply = _apply(state, kind, text, client_turn_id, confirm_on or date.today())
     state["turns"][client_turn_id] = reply
+    _save_chat(token, state, text, "", state["language"], reply)
     log_event(
         logger,
         "turn.done",
@@ -107,6 +112,36 @@ def take_turn(token: str, text: str, client_turn_id: str, confirm_on: date | Non
     return reply
 
 
+def _save_chat(token: str, state: dict, said: str, said_en: str, said_language: str, reply: dict) -> None:
+    chat.record(
+        session_id=_session_id(token),
+        shop_code=state["shop_code"],
+        order_code=state.get("order_code"),
+        said=said,
+        said_en=said_en,
+        said_language=said_language,
+        reply=reply.get("reply_text", ""),
+        reply_en="",
+        reply_language=reply.get("language", "en"),
+        phase=reply.get("phase"),
+    )
+
+
+def _session_id(token: str) -> str:
+    return hashlib.sha1(token.encode()).hexdigest()[:16]
+
+
+def chat_for(token: str) -> list[dict]:
+    _live(token)
+    return chat.for_session(_session_id(token))
+
+
+def chat_for_manager(token: str, shop_code: str | None, order_code: str | None, limit: int) -> list[dict]:
+    if not manager_live(token):
+        raise KeyError(token)
+    return chat.for_manager(shop_code, order_code, limit)
+
+
 def take_audio_turn(token: str, audio: bytes, mime_type: str, client_turn_id: str, confirm_on: date | None = None) -> dict:
     state = _live(token)
     if client_turn_id in state["turns"]:
@@ -114,7 +149,7 @@ def take_audio_turn(token: str, audio: bytes, mime_type: str, client_turn_id: st
         return state["turns"][client_turn_id]
     state["last_active"] = _now()
     before = state["phase"]
-    card = {"phase": before, "slots": state["slots"].model_dump(), "order_code": state["order_code"], "shop_code": state["shop_code"], "language": state.get("language", "en")}
+    card = _hear_card(state)
     try:
         heard = hear(audio, mime_type, card)
     except GeminiNotConfigured:
@@ -130,9 +165,20 @@ def take_audio_turn(token: str, audio: bytes, mime_type: str, client_turn_id: st
         state["turns"][client_turn_id] = reply
         return reply
 
+    if _garbled(heard.transcript):
+        # Korean, Chinese, Cyrillic and similar scripts only appear when the model hallucinates on a tiny or very
+        # noisy clip. Ask again instead of acting on it.
+        log_event(logger, "turn.garbled", shop_code=state["shop_code"], transcript=heard.transcript)
+        heard = Heard(kind="unclear", language="en")
     state["transcript"] = heard.transcript
+    state["transcript_en"] = heard.english
     if _keeps_the_same_day(heard.transcript):
         heard.days = None
+    elif heard.days is None:
+        # The model sometimes leaves days empty for "ondu dina" or "char din me". Read the words ourselves.
+        spoken = days_from_words(heard.transcript) or days_from_words(heard.english)
+        if spoken:
+            heard.days = spoken  # type: ignore[assignment]
     state["language"] = _language_after_clip(state, heard)
     day = confirm_on or date.today()
     state["confirm_on"] = day
@@ -148,12 +194,35 @@ def take_audio_turn(token: str, audio: bytes, mime_type: str, client_turn_id: st
             slots = read_slots(heard.transcript, slots)
         reply = _fill_slots(state, slots, client_turn_id, day)
     state["turns"][client_turn_id] = reply
+    _save_chat(token, state, heard.transcript, heard.english, state["language"], reply)
     log_event(logger, "turn.done", shop_code=state["shop_code"], from_phase=before, phase=state["phase"], order_code=state["order_code"])
     return reply
 
 
+_ALIEN_SCRIPTS = re.compile(r"[Ͱ-ϿЀ-ӿ֐-׿฀-๿ᄀ-ᇿ぀-ヿ㐀-鿿가-힯]")
+
+
+def _garbled(transcript: str) -> bool:
+    return bool(_ALIEN_SCRIPTS.search(transcript or ""))
+
+
+def _hear_card(state: dict) -> dict:
+    """What the listener may know. No phase, no saved day, no language: the model copied those into short clips
+    (a clip of "in two days" came back as "yes", and as days 4 from the card)."""
+    slot = state["slots"]
+    known = {key: value for key, value in (("product", slot.product_text), ("qty", slot.qty), ("unit", slot.unit)) if value}
+    card: dict = {"known": known} if known else {}
+    gaps = slot.missing() if state["phase"] == "collecting" else []
+    if gaps:
+        card["just_asked"] = {"product": "product", "qty": "quantity", "unit": "quantity", "days": "days"}.get(gaps[0], gaps[0])
+    return card
+
+
 def _language_after_clip(state: dict, heard: Heard) -> str:
-    return language_from_clip(heard.transcript or "", heard.language, state.get("language", "en"))
+    session = state.get("language", "en")
+    if heard.kind == "unclear" and not heard.items and heard.days is None and heard.language == "en":
+        return session  # only noise was heard. The model says "en" by default, so do not switch on it
+    return language_from_clip(heard.transcript or "", heard.language, session)
 
 
 def _kind_from_audio(heard: Heard) -> str:
@@ -163,12 +232,13 @@ def _kind_from_audio(heard: Heard) -> str:
             return "slots"
         return heard.kind
     if heard.kind == "unclear":
-        if heard.items or guessed == "slots":
+        if heard.items or guessed == "slots" or heard.days is not None:
             return "slots"
         return "unclear"
     if guessed in ("yes", "no", "repeat") and not heard.items:
         return guessed
-    if guessed == "slots" or heard.items:
+    # The model already read the day or the goods. The word parser only knows digits, so "दो दिन" looks like nothing to it.
+    if guessed == "slots" or heard.items or heard.days is not None:
         return "slots"
     return "unclear"
 
@@ -504,6 +574,7 @@ def _reply(state: dict, text: str) -> dict:
         "shop_code": state["shop_code"],
         "language": state.get("language", "en"),
         "transcript": state.get("transcript", ""),
+        "transcript_en": state.get("transcript_en", ""),
         "card": state.get("card"),
     }
 

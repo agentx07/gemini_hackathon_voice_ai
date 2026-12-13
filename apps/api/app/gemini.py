@@ -3,6 +3,8 @@
 import json
 import logging
 import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from functools import lru_cache
 from typing import Literal
 
 from pydantic import BaseModel, ValidationError
@@ -14,6 +16,7 @@ from .understand import normalize_language
 
 logger = logging.getLogger("app.gemini")
 
+YES_PHASES = ("awaiting_summary_yes", "quoted", "quoted_amendment", "awaiting_amend_yes", "needs_manager")
 MAX_AUDIO_BYTES = 2_000_000
 MIN_AUDIO_BYTES = 800
 
@@ -36,6 +39,7 @@ class HeardItem(BaseModel):
 
 class Heard(BaseModel):
     transcript: str = ""
+    english: str = ""
     kind: Literal["slots", "yes", "no", "repeat", "unclear"] = "unclear"
     product_text: str | None = None
     qty: float | None = None
@@ -46,8 +50,49 @@ class Heard(BaseModel):
     note: str = ""
 
 
+@lru_cache(maxsize=1)
+def _client():
+    from google import genai
+
+    return genai.Client(api_key=settings.gemini_api_key)
+
+
+def warm_up() -> None:
+    """Open the connection before the first shopkeeper speaks."""
+    if settings.gemini_configured:
+        try:
+            _client().models.get(model=settings.gemini_model)
+        except Exception:
+            logger.warning("gemini.warm_up_failed")
+
+
+def _load_json(raw: str):
+    try:
+        return json.loads(raw)
+    except ValueError:
+        # Occasionally the model adds text around the JSON or cuts it short. Take the first complete object.
+        start = raw.find("{")
+        while start != -1:
+            depth = 0
+            for index in range(start, len(raw)):
+                depth += raw[index] == "{"
+                depth -= raw[index] == "}"
+                if depth == 0:
+                    try:
+                        return json.loads(raw[start : index + 1])
+                    except ValueError:
+                        break
+            start = raw.find("{", start + 1)
+        raise GeminiHeardError("bad_json") from None
+
+
 def parse_heard(raw: str | dict) -> Heard:
-    data = json.loads(raw) if isinstance(raw, str) else dict(raw)
+    data = _load_json(raw) if isinstance(raw, str) else raw
+    if isinstance(data, list):  # the model sometimes wraps the answer in a list
+        data = next((entry for entry in data if isinstance(entry, dict)), {})
+    if not isinstance(data, dict):
+        raise GeminiHeardError("bad_json")
+    data = dict(data)
     kind = data.get("kind")
     if kind not in ("slots", "yes", "no", "repeat", "unclear"):
         kind = "unclear"
@@ -71,6 +116,7 @@ def parse_heard(raw: str | dict) -> Heard:
         product = None
     language = normalize_language(None if data.get("language") is None else str(data.get("language")), "en")
     transcript = str(data.get("transcript") or "").strip()[:500]
+    english = str(data.get("english") or "").strip()[:500]
     note = str(data.get("note") or "").strip()[:240]
     items: list[HeardItem] = []
     for raw_item in data.get("items") or []:
@@ -93,6 +139,7 @@ def parse_heard(raw: str | dict) -> Heard:
     try:
         return Heard(
             transcript=transcript,
+            english=english,
             kind=kind,
             product_text=product,
             qty=qty,
@@ -104,6 +151,32 @@ def parse_heard(raw: str | dict) -> Heard:
         )
     except ValidationError as exc:
         raise GeminiHeardError("bad_json") from exc
+
+
+_RACE = ThreadPoolExecutor(max_workers=8, thread_name_prefix="hear")
+HEDGE_AFTER_SECONDS = 4.0  # 3.8-flash with thinking off averages 2.5 s, so only a real stall starts a second call
+_NO_THINKING_CONTROL = False
+
+
+def _hedged(call) -> str:
+    """Run the call. If it is still going after a few seconds, start a second one and take the first answer."""
+    first = _RACE.submit(call)
+    done, _ = wait([first], timeout=HEDGE_AFTER_SECONDS)
+    if done:
+        return first.result()
+    second = _RACE.submit(call)
+    log_event(logger, "gemini.hedged")
+    failure: BaseException | None = None
+    pending = {first, second}
+    while pending:
+        finished, pending = wait(pending, return_when=FIRST_COMPLETED)
+        for future in finished:
+            try:
+                return future.result()
+            except Exception as exc:  # the other one may still answer
+                failure = exc
+    assert failure is not None
+    raise failure
 
 
 def normalize_mime(mime_type: str) -> str:
@@ -121,33 +194,53 @@ def hear(audio: bytes, mime_type: str, state_card: dict) -> Heard:
     if len(audio) > MAX_AUDIO_BYTES:
         raise GeminiHeardError("clip_too_long")
 
-    from google import genai
     from google.genai import types
 
     mime = normalize_mime(mime_type)
-    client = genai.Client(api_key=settings.gemini_api_key)
+    client = _client()
     started = time.perf_counter()
-    response = client.models.generate_content(
-        model=settings.gemini_model,
-        contents=[
-            types.Content(
-                role="user",
-                parts=[
-                    types.Part.from_text(text=json.dumps(state_card)),
-                    types.Part.from_bytes(data=audio, mime_type=mime),
-                ],
-            )
-        ],
-        config=types.GenerateContentConfig(
+    state_card = dict(state_card)
+    # The card's language only biased short clips ("in two days" came back as Hindi in a Hindi session).
+    # The server keeps the conversation's language for a lone yes/no, so the model never needs it.
+    state_card.pop("language", None)
+    contents = [
+        types.Content(
+            role="user",
+            parts=[
+                types.Part.from_text(text=json.dumps(state_card, separators=(",", ":"))),
+                types.Part.from_bytes(data=audio, mime_type=mime),
+            ],
+        )
+    ]
+    def make(thinking: bool):
+        extra = {"thinking_config": types.ThinkingConfig(thinking_budget=settings.gemini_thinking_budget)} if thinking else {}
+        return types.GenerateContentConfig(
             system_instruction=HEAR_INSTRUCTION,
             temperature=0.2,
-            max_output_tokens=300,
+            max_output_tokens=400,
             response_mime_type="application/json",
-        ),
-    )
+            **extra,
+        )
+
+    def call() -> str:
+        global _NO_THINKING_CONTROL
+        try:
+            reply = client.models.generate_content(model=settings.gemini_model, contents=contents, config=make(not _NO_THINKING_CONTROL))
+        except Exception as error:
+            if _NO_THINKING_CONTROL or "thinking" not in str(error).lower() and "INVALID_ARGUMENT" not in str(error):
+                raise
+            _NO_THINKING_CONTROL = True  # this model has no thinking budget; stop sending one
+            reply = client.models.generate_content(model=settings.gemini_model, contents=contents, config=make(False))
+        return (reply.text or "").strip()
+
+    text = _hedged(call)
+    try:
+        heard = parse_heard(text)
+    except GeminiHeardError:
+        log_event(logger, "gemini.retry_bad_json")
+        text = _hedged(call)  # one more try before giving up
+        heard = parse_heard(text)
     elapsed_ms = round((time.perf_counter() - started) * 1000, 1)
-    text = (response.text or "").strip()
-    heard = parse_heard(text)
     log_event(
         logger,
         "gemini.heard",

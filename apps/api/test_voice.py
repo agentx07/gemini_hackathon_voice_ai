@@ -124,3 +124,22 @@ if __name__ == "__main__":
     test_every_language_code_is_kept()
     test_noisy_clip_is_read_back_until_a_clear_yes()
     print("voice parse ok")
+
+
+def test_a_garbled_transcript_is_asked_again_and_keeps_the_language():
+    from datetime import date
+
+    from app import turns
+    from app.gemini import Heard
+
+    token = turns.open_session("t-nagar")["token"]
+    turns.SESSIONS[token]["language"] = "kn"
+    original = turns.hear
+    turns.hear = lambda audio, mime, card: Heard(transcript="원두 디나", kind="slots", language="kn", days=1)
+    try:
+        reply = turns.take_audio_turn(token, b"x" * 1000, "audio/webm", "garble-1", date(2026, 12, 5))
+    finally:
+        turns.hear = original
+    assert reply["language"] == "kn"
+    assert reply["phase"] == "collecting"
+    assert reply["transcript"] == ""

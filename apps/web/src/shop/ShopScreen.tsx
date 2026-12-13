@@ -37,12 +37,28 @@ type Card = {
   limit: number | null;
 };
 
+export type Msg = {
+  role: "shopkeeper" | "agent";
+  text: string;
+  text_en: string;
+  language: string;
+  at: string;
+};
+
+// Native words first, then the English in brackets when the language is not English.
+export function withEnglish(text: string, english: string | undefined, language: string | undefined) {
+  const en = (english ?? "").trim();
+  if (!en || language === "en" || en.toLowerCase() === text.trim().toLowerCase()) return text;
+  return `${text} (${en})`;
+}
+
 type Turn = {
   reply_text: string;
   phase: string;
   order_code: string | null;
   language?: string;
   transcript?: string;
+  transcript_en?: string;
   card?: Card | null;
 };
 
@@ -191,6 +207,7 @@ export function ShopScreen() {
   const [text, setText] = useState("I want 10 kg rice within 2 days");
   const [reply, setReply] = useState("Choose the shop for this till.");
   const [heard, setHeard] = useState("");
+  const [messages, setMessages] = useState<Msg[]>([]);
   const [phase, setPhase] = useState("locked");
   const [card, setCard] = useState<Card | null>(null);
   const [busy, setBusy] = useState(false);
@@ -203,6 +220,16 @@ export function ShopScreen() {
   const started = useRef(0);
   const audioCtx = useRef<AudioContext | null>(null);
   const talking = useRef<AudioBufferSourceNode | null>(null);
+  const queued = useRef<AudioBufferSourceNode[]>([]);
+  const micStream = useRef<MediaStream | null>(null);
+  // Gemini's voice has no speed setting, so it is sped up here. Pitch rises a little with speed.
+  const [speed, setSpeed] = useState(() => Number(localStorage.getItem("refill_speed")) || 1.15);
+  const speedRef = useRef(speed);
+  speedRef.current = speed;
+  const liveWs = useRef<WebSocket | null>(null);
+  const liveStop = useRef<(() => void) | null>(null);
+  const livePlayAt = useRef(0);
+  const [live, setLive] = useState<"off" | "connecting" | "on">("off");
   const talkAbort = useRef<AbortController | null>(null);
 
   useEffect(() => {
@@ -220,6 +247,7 @@ export function ShopScreen() {
         setToken(saved);
         setShop(savedShop);
         setPhase(body.phase);
+        loadChat(saved);
         setReply(`${shopBy(savedShop)?.label ?? "This shop"} is still signed in on this till.`);
       })
       .catch(() => undefined);
@@ -250,6 +278,14 @@ export function ShopScreen() {
   function stopTalking() {
     talkAbort.current?.abort();
     talkAbort.current = null;
+    for (const item of queued.current) {
+      try {
+        item.stop();
+      } catch {
+        /* already finished */
+      }
+    }
+    queued.current = [];
     const node = talking.current;
     talking.current = null;
     try {
@@ -260,6 +296,52 @@ export function ShopScreen() {
     window.speechSynthesis?.cancel();
   }
 
+  // Gemini voice: raw 24 kHz 16-bit PCM arrives in pieces and each piece is queued to play at once.
+  async function playStream(body: Turn, ctx: AudioContext, controller: AbortController): Promise<boolean> {
+    const response = await fetch("/v1/speak/stream", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token, text: body.reply_text, language: body.language || "en" }),
+      signal: controller.signal,
+    });
+    if (!response.ok || !response.body) return false;
+    const rate = Number(response.headers.get("X-Sample-Rate")) || 24000;
+    const reader = response.body.getReader();
+    let leftover = new Uint8Array(0);
+    let playAt = 0;
+    let got = false;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done || controller.signal.aborted) break;
+      if (!value || !value.length) continue;
+      const merged = new Uint8Array(leftover.length + value.length);
+      merged.set(leftover);
+      merged.set(value, leftover.length);
+      const whole = merged.length - (merged.length % 2);
+      leftover = merged.slice(whole);
+      if (!whole) continue;
+      const view = new DataView(merged.buffer, 0, whole);
+      const samples = new Float32Array(whole / 2);
+      for (let i = 0; i < samples.length; i++) samples[i] = view.getInt16(i * 2, true) / 32768;
+      const buffer = ctx.createBuffer(1, samples.length, rate);
+      buffer.copyToChannel(samples, 0);
+      const node = ctx.createBufferSource();
+      node.buffer = buffer;
+      node.connect(ctx.destination);
+      if (!got) playAt = ctx.currentTime + 0.06;
+      playAt = Math.max(playAt, ctx.currentTime + 0.01);
+      node.playbackRate.value = speedRef.current;
+      node.start(playAt);
+      playAt += buffer.duration / speedRef.current;
+      queued.current.push(node);
+      node.onended = () => {
+        queued.current = queued.current.filter((item) => item !== node);
+      };
+      got = true;
+    }
+    return got;
+  }
+
   async function speak(body: Turn) {
     if (!body.reply_text || !token) return;
     stopTalking();
@@ -268,6 +350,12 @@ export function ShopScreen() {
     if (!ctx) return;
     const controller = new AbortController();
     talkAbort.current = controller;
+    try {
+      if (await playStream(body, ctx, controller)) return;
+    } catch {
+      if (controller.signal.aborted) return;
+    }
+    if (controller.signal.aborted) return;
     try {
       const response = await fetch("/v1/speak", {
         method: "POST",
@@ -287,13 +375,20 @@ export function ShopScreen() {
       node.onended = () => {
         if (talking.current === node) talking.current = null;
       };
+      node.playbackRate.value = speedRef.current;
       node.start();
     } catch {
       /* a new clip cancelled this one, or the voice service was down */
     }
   }
 
+  function releaseMic() {
+    micStream.current?.getTracks().forEach((track) => track.stop());
+    micStream.current = null;
+  }
+
   function lock(message: string) {
+    releaseMic();
     localStorage.removeItem("refill_token");
     localStorage.removeItem("refill_shop");
     setToken(null);
@@ -301,19 +396,159 @@ export function ShopScreen() {
     setReady(false);
     setCard(null);
     setHeard("");
+    setMessages([]);
     setPhase("locked");
     setLanguage("en");
     setReply(message);
   }
 
-  function applyTurn(body: Turn) {
+  function loadChat(sessionToken: string | null = token) {
+    if (!sessionToken) return;
+    fetch(`/v1/chat?token=${sessionToken}`)
+      .then((response) => (response.ok ? response.json() : null))
+      .then((body) => {
+        if (body?.messages) setMessages(body.messages as Msg[]);
+      })
+      .catch(() => undefined);
+  }
+
+  // ---- Live mode: open mic, Gemini Live hears and speaks, the shopkeeper can cut in at any time ----
+  const WORKLET = `class Tap extends AudioWorkletProcessor {
+    process(inputs) { const ch = inputs[0] && inputs[0][0]; if (ch) this.port.postMessage(ch.slice(0)); return true; }
+  }
+  registerProcessor("tap", Tap);`;
+
+  function schedulePcm(ctx: AudioContext, data: Uint8Array, rate: number) {
+    const whole = data.length - (data.length % 2);
+    if (!whole) return;
+    const view = new DataView(data.buffer, data.byteOffset, whole);
+    const samples = new Float32Array(whole / 2);
+    for (let i = 0; i < samples.length; i++) samples[i] = view.getInt16(i * 2, true) / 32768;
+    const buffer = ctx.createBuffer(1, samples.length, rate);
+    buffer.copyToChannel(samples, 0);
+    const node = ctx.createBufferSource();
+    node.buffer = buffer;
+    node.connect(ctx.destination);
+    livePlayAt.current = Math.max(livePlayAt.current, ctx.currentTime + 0.04);
+    node.playbackRate.value = speedRef.current;
+    node.start(livePlayAt.current);
+    livePlayAt.current += buffer.duration / speedRef.current;
+    queued.current.push(node);
+    node.onended = () => {
+      queued.current = queued.current.filter((item) => item !== node);
+    };
+  }
+
+  function stopLive(message = "") {
+    const ws = liveWs.current;
+    liveWs.current = null;
+    if (ws && ws.readyState <= 1) ws.close();
+    liveStop.current?.();
+    liveStop.current = null;
+    stopTalking();
+    livePlayAt.current = 0;
+    setLive("off");
+    if (message) setNotice(message);
+  }
+
+  async function startLive() {
+    if (!token || live !== "off") return;
+    unlockAudio();
+    stopTalking();
+    setNotice("");
+    setLive("connecting");
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
+      });
+    } catch {
+      setLive("off");
+      setNotice("The microphone is blocked. Allow it, or hold the button.");
+      return;
+    }
+    const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    const micCtx = new Ctx();
+    const protocol = window.location.protocol === "https:" ? "wss" : "ws";
+    const ws = new WebSocket(`${protocol}://${window.location.host}/v1/live?token=${token}`);
+    ws.binaryType = "arraybuffer";
+    liveWs.current = ws;
+    let inRate = 16000;
+    let outRate = 24000;
+    let stopped = false;
+    const cleanup = () => {
+      if (stopped) return;
+      stopped = true;
+      stream.getTracks().forEach((track) => track.stop());
+      void micCtx.close();
+    };
+    liveStop.current = cleanup;
+
+    ws.onmessage = async (event) => {
+      if (event.data instanceof ArrayBuffer) {
+        const ctx = audioCtx.current;
+        if (ctx) schedulePcm(ctx, new Uint8Array(event.data), outRate);
+        return;
+      }
+      const body = JSON.parse(event.data as string);
+      if (body.type === "ready") {
+        inRate = body.in_rate ?? 16000;
+        outRate = body.out_rate ?? 24000;
+        const blob = new URL(URL.createObjectURL(new Blob([WORKLET], { type: "application/javascript" })));
+        await micCtx.audioWorklet.addModule(blob.href);
+        const source = micCtx.createMediaStreamSource(stream);
+        const tap = new AudioWorkletNode(micCtx, "tap");
+        const ratio = micCtx.sampleRate / inRate;
+        let carry = new Float32Array(0);
+        tap.port.onmessage = (frame: MessageEvent<Float32Array>) => {
+          if (ws.readyState !== 1) return;
+          const input = new Float32Array(carry.length + frame.data.length);
+          input.set(carry);
+          input.set(frame.data, carry.length);
+          const count = Math.floor(input.length / ratio);
+          const out = new Int16Array(count);
+          for (let i = 0; i < count; i++) {
+            const sample = Math.max(-1, Math.min(1, input[Math.floor(i * ratio)]));
+            out[i] = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
+          }
+          carry = input.slice(Math.floor(count * ratio));
+          if (count) ws.send(out.buffer);
+        };
+        source.connect(tap);
+        setLive("on");
+      } else if (body.type === "turn") {
+        applyTurn(body as Turn, false);
+      } else if (body.type === "heard") {
+        setHeard(body.text as string);
+      } else if (body.type === "interrupted") {
+        stopTalking();
+        livePlayAt.current = 0;
+      } else if (body.type === "error") {
+        if (body.code === 401) lock("The till slept for 30 minutes. Sign in again.");
+        else stopLive(body.detail as string);
+      }
+    };
+    ws.onclose = () => {
+      if (liveWs.current === ws) {
+        liveWs.current = null;
+        cleanup();
+        stopTalking();
+        setLive("off");
+      }
+    };
+    ws.onerror = () => stopLive("Live voice could not start. Hold the button instead.");
+  }
+
+  function applyTurn(body: Turn, speakIt = true) {
     if (body.reply_text) setReply(body.reply_text);
     if (body.language) setLanguage(body.language);
-    setHeard(body.transcript ?? "");
+    setHeard(withEnglish(body.transcript ?? "", body.transcript_en, body.language));
+    loadChat();
+    window.setTimeout(loadChat, 2500); // the English line for the reply is added a moment later
     setPhase(body.phase);
     if (body.card) setCard(body.card);
     setNotice("");
-    if (body.reply_text) speak(body);
+    if (body.reply_text && speakIt) speak(body);
   }
 
   async function choose(code: string) {
@@ -335,6 +570,7 @@ export function ShopScreen() {
     setPhase(body.phase);
     setCard(null);
     setHeard("");
+    setMessages([]);
     setReady(true);
     setReply("Hold the button and say the whole order. Rice, dal, oil, whatever you need.");
   }
@@ -350,6 +586,8 @@ export function ShopScreen() {
   }
 
   function signOut() {
+    releaseMic();
+    stopLive();
     stopTalking();
     lock("This till is logged out. Choose the shop again.");
   }
@@ -402,23 +640,29 @@ export function ShopScreen() {
     event.preventDefault();
     unlockAudio();
     if (!token || busy || listening) return;
-    let stream: MediaStream;
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-      });
-    } catch {
-      setNotice("The microphone is blocked. Allow it, or send a typed line.");
-      return;
+    // The mic stays open between presses (tracks are only switched off), so recording starts at once
+    // and the first word is not lost to the browser's slow getUserMedia.
+    let stream = micStream.current;
+    if (!stream || stream.getAudioTracks().every((track) => track.readyState === "ended")) {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
+        });
+        micStream.current = stream;
+      } catch {
+        setNotice("The microphone is blocked. Allow it, or send a typed line.");
+        return;
+      }
     }
+    stream.getAudioTracks().forEach((track) => (track.enabled = true));
     const mime = mimeType();
-    const rec = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
+    const rec = new MediaRecorder(stream, mime ? { mimeType: mime, audioBitsPerSecond: 64000 } : undefined);
     chunks.current = [];
     rec.ondataavailable = (item) => {
       if (item.data.size) chunks.current.push(item.data);
     };
     rec.onstop = () => {
-      stream.getTracks().forEach((track) => track.stop());
+      if (recorder.current === rec) stream.getAudioTracks().forEach((track) => (track.enabled = false));
       const blob = new Blob(chunks.current, { type: rec.mimeType || "audio/webm" });
       const held = performance.now() - started.current;
       if (held < 400 || blob.size < 800) {
@@ -441,7 +685,12 @@ export function ShopScreen() {
   function pointerUp() {
     const rec = recorder.current;
     setListening(false);
-    if (rec && rec.state === "recording") rec.stop();
+    // Keep recording a moment after release so the last syllable is not clipped.
+    if (rec && rec.state === "recording") {
+      window.setTimeout(() => {
+        if (rec.state === "recording") rec.stop();
+      }, 250);
+    }
   }
 
   async function sendText() {
@@ -510,6 +759,20 @@ export function ShopScreen() {
             <span className="logo">R</span>
             <strong>{current?.label ?? "Refill"}</strong>
           </div>
+          <select
+            className="pill"
+            aria-label="Voice speed"
+            value={speed}
+            onChange={(event) => {
+              const next = Number(event.target.value);
+              setSpeed(next);
+              localStorage.setItem("refill_speed", String(next));
+            }}
+          >
+            <option value={1}>Voice: normal</option>
+            <option value={1.15}>Voice: fast</option>
+            <option value={1.3}>Voice: faster</option>
+          </select>
           <button className="pill" type="button" onClick={signOut}>
             {language === "hi" ? "लॉग आउट" : language === "ta" ? "வெளியேறு" : "Log out"}
           </button>
@@ -523,6 +786,21 @@ export function ShopScreen() {
         </section>
         {notice && <p className="notice">{notice}</p>}
         {showSlip && card && <Receipt card={card} language={language} />}
+        {messages.length > 0 && (
+          <section className="card chat" aria-label="Conversation">
+            {messages.map((message, index) => (
+              <p className={`bubble ${message.role}`} key={`${message.at}-${index}`}>
+                <span className="who">{message.role === "agent" ? "Warehouse" : "You"}</span>
+                {withEnglish(message.text, message.text_en, message.language)}
+              </p>
+            ))}
+          </section>
+        )}
+        {phase !== "placed" && live === "off" && (
+          <button className="send" type="button" onClick={() => void startLive()}>
+            Talk live, hands free (use earphones)
+          </button>
+        )}
         {phase !== "placed" && (
           <details className="typed">
             <summary>Type instead</summary>
@@ -538,6 +816,11 @@ export function ShopScreen() {
         {phase === "placed" ? (
           <button className="hold" type="button" onClick={startAnother}>
             {language === "hi" ? "नया ऑर्डर" : language === "ta" ? "புதிய ஆர்டர்" : "New order"}
+          </button>
+        ) : live !== "off" ? (
+          <button className="hold split live" type="button" onClick={() => stopLive()}>
+            <span>{live === "connecting" ? "Connecting" : "Live. Just talk"}</span>
+            <span>Tap to stop</span>
           </button>
         ) : (
           <button

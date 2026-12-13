@@ -154,7 +154,7 @@ def test_cancel_releases_and_reverses():
 
 def test_erp_shape_matches_screens():
     body = books()
-    assert set(body) == {"accounts", "orders", "journal", "events"}
+    assert set(body) == {"accounts", "orders", "journal", "events", "warehouse_name"}
     order = next(row for row in body["orders"] if row["order_code"] == ORDER)
     assert order["version"] == 2 and order["term_code"] == "NET14"
     history = [event["event_type"] for event in body["events"] if event["order_code"] == ORDER]

@@ -510,3 +510,11 @@ button.item { width: 100%; font-weight: 400; }
   .erp nav p { width: 100%; }
   .figures { grid-template-columns: 1fr; }
 }
+
+.chat { display: flex; flex-direction: column; gap: 8px; max-height: 360px; overflow-y: auto; }
+.bubble { margin: 0; padding: 10px 12px; border-radius: 14px; font-size: 15px; line-height: 1.4; max-width: 88%; }
+.bubble .who { display: block; font-size: 11px; font-weight: 700; letter-spacing: 0.04em; opacity: 0.6; margin-bottom: 2px; }
+.bubble.agent { background: var(--line); align-self: flex-start; }
+.bubble.shopkeeper { background: var(--brand-deep); color: #fff; align-self: flex-end; }
+
+select.pill { appearance: none; padding: 6px 10px; font: inherit; font-size: 12px; }
