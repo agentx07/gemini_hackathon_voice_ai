@@ -9,8 +9,10 @@ from datetime import date, timedelta
 from decimal import Decimal
 from uuid import uuid4
 
+from psycopg.types.json import Jsonb
+
 from .config import settings
-from .contract import CheckResult, Money, Payment, Slots, Summary
+from .contract import CheckResult, Line, Money, Payment, Slots, Summary
 from .db import CENT, WAREHOUSE_KEY, as_float, connect, money
 from .logging_config import log_event
 
@@ -43,6 +45,94 @@ def _fail(reason: str, phase: str = "collecting", say: dict | None = None) -> Ch
     return CheckResult(ok=False, phase=phase, reason=reason, say=say)
 
 
+def _wanted(slots: Slots) -> list[Line]:
+    if slots.lines:
+        return list(slots.lines)
+    if slots.product_text and slots.qty is not None and slots.unit is not None:
+        return [Line(product_text=slots.product_text, qty=slots.qty, unit=slots.unit)]
+    return []
+
+
+def price_order(rows: list[dict], discount_pct, delivery_fee) -> tuple[dict, list[dict]]:
+    """Price every line. Delivery is charged once, on the first line.
+
+    discount_pct is the term percent: 2 means 2 percent. One product keeps the
+    same total as before. The line totals add up to the order total.
+    """
+    goods = money(sum((Decimal(str(row["price_ex_gst"])) * Decimal(str(row["qty"])) for row in rows), Decimal(0)))
+    discount = money(goods * Decimal(str(discount_pct)) / Decimal(100))
+    delivery = money(delivery_fee)
+    rate = Decimal(str(rows[0]["gst_rate"]))
+    same_rate = all(Decimal(str(row["gst_rate"])) == rate for row in rows)
+    shares: list[dict] = []
+    discount_left = discount
+    for index, row in enumerate(rows):
+        line_goods = money(Decimal(str(row["price_ex_gst"])) * Decimal(str(row["qty"])))
+        if index == len(rows) - 1:
+            line_discount = discount_left
+        elif goods == 0:
+            line_discount = Decimal(0)
+        else:
+            line_discount = money(discount * line_goods / goods)
+            discount_left -= line_discount
+        line_delivery = delivery if index == 0 else Decimal(0)
+        shares.append({"row": row, "goods": line_goods, "discount": line_discount, "delivery": line_delivery})
+    if same_rate:
+        gst = money((goods - discount + delivery) * rate)
+    else:
+        gst = money(sum(
+            (share["goods"] - share["discount"] + share["delivery"]) * Decimal(str(share["row"]["gst_rate"]))
+            for share in shares
+        ))
+    cgst = money(gst / 2)
+    sgst = gst - cgst
+    total = goods - discount + delivery + gst
+    base = goods - discount + delivery
+    cgst_left = cgst
+    sgst_left = sgst
+    lines: list[dict] = []
+    running = Decimal(0)
+    for index, share in enumerate(shares):
+        part = share["goods"] - share["discount"] + share["delivery"]
+        if index == len(shares) - 1:
+            line_cgst = cgst_left
+            line_sgst = sgst_left
+            line_total = total - running
+        elif base == 0:
+            line_cgst = Decimal(0)
+            line_sgst = Decimal(0)
+            line_total = part
+            running += line_total
+        else:
+            line_cgst = money(cgst * part / base)
+            line_sgst = money(sgst * part / base)
+            cgst_left -= line_cgst
+            sgst_left -= line_sgst
+            line_total = part + line_cgst + line_sgst
+            running += line_total
+        row = share["row"]
+        lines.append({
+            "product_key": int(row["product_key"]),
+            "product_name": row["product_name"],
+            "qty": str(Decimal(str(row["qty"]))),
+            "unit_price_ex_gst": str(money(row["price_ex_gst"])),
+            "discount": str(share["discount"]),
+            "delivery_ex_gst": str(share["delivery"]),
+            "cgst": str(line_cgst),
+            "sgst": str(line_sgst),
+            "line_total": str(line_total),
+        })
+    totals = {
+        "goods": goods,
+        "discount": discount,
+        "delivery": delivery,
+        "cgst": cgst,
+        "sgst": sgst,
+        "total": total,
+    }
+    return totals, lines
+
+
 def _best_vendor(cur, product_key: int, qty: Decimal, days: int) -> dict | None:
     """Full-quantity offers only, lead time inside the days asked, cheapest landed first.
 
@@ -70,25 +160,55 @@ def _best_vendor(cur, product_key: int, qty: Decimal, days: int) -> dict | None:
     return {"vendor_key": row["vendor_key"], "landed": landed, "budget": Decimal(row["max_landed_cost_per_unit"])}
 
 
+def _free_stock(cur, product_key: int, order_code: str | None) -> Decimal:
+    cur.execute(
+        "select on_hand, reserved from inventory_balance where product_key = %s and warehouse_key = %s",
+        (product_key, WAREHOUSE_KEY),
+    )
+    stock = cur.fetchone()
+    free = Decimal(stock["on_hand"]) - Decimal(stock["reserved"])
+    if order_code:
+        cur.execute(
+            "select coalesce(sum(qty), 0) as q from fact_order_line where order_code = %s and product_key = %s",
+            (order_code, product_key),
+        )
+        free += Decimal(cur.fetchone()["q"])
+    return free
+
+
+def _vendor_or_fail(cur, shop: dict, product: dict, qty: Decimal, days: int, amending: bool) -> tuple[str, int | None, Decimal | None] | CheckResult:
+    if amending:
+        return _fail("not_enough_to_amend")
+    offer = _best_vendor(cur, product["product_key"], qty, days)
+    if offer is None:
+        return _fail("cannot_deliver")
+    if offer["landed"] > offer["budget"]:
+        cur.execute(
+            "select 1 from fact_manager_review where shop_key = %s and product_key = %s "
+            "and vendor_key = %s and decision is null",
+            (shop["shop_key"], product["product_key"], offer["vendor_key"]),
+        )
+        if cur.fetchone() is None:
+            cur.execute(
+                "insert into fact_manager_review (shop_key, product_key, vendor_key, landed_cost, approved_max) "
+                "values (%s, %s, %s, %s, %s)",
+                (shop["shop_key"], product["product_key"], offer["vendor_key"], offer["landed"], offer["budget"]),
+            )
+        return CheckResult(ok=False, phase="needs_manager", reason="needs_manager")
+    return "vendor", offer["vendor_key"], offer["landed"]
+
+
 def _check_db(conn, shop_code: str, slots: Slots, active_order_code: str | None, confirm_on: date) -> CheckResult:
     cur = conn.cursor()
-    if slots.product_text is None or slots.qty is None or slots.unit is None or slots.days is None:
+    wanted = _wanted(slots)
+    if not wanted or slots.days is None:
         return _fail("missing_slot")
-
-    # 1. Alias
-    cur.execute(PRODUCT_SQL, (slots.product_text.strip().lower(),))
-    product = cur.fetchone()
-    if product is None:
-        return _fail("missing_slot")
-    if product["unit"] != slots.unit:
-        return _fail("missing_slot", say={"unit": product["unit"]})
 
     cur.execute(SHOP_SQL, (shop_code,))
     shop = cur.fetchone()
     if shop is None:
         return _fail("missing_slot")
 
-    # 2. Amendment: the term and due date come from the existing order
     order = None
     if active_order_code:
         cur.execute(
@@ -102,10 +222,6 @@ def _check_db(conn, shop_code: str, slots: Slots, active_order_code: str | None,
     term_key = order["term_key"] if order else shop["term_key"]
     cur.execute(TERM_SQL, (term_key,))
     term = cur.fetchone()
-
-    qty = Decimal(str(slots.qty))
-    goods = money(Decimal(str(product["price_ex_gst"])) * qty)
-    discount = money(goods * Decimal(str(term["discount_pct"])) / Decimal(100))
     cur.execute(
         "select fee_ex_gst, capacity_per_day from delivery_rules where zone = %s and sla_days = %s",
         (shop["zone"], slots.days),
@@ -113,12 +229,43 @@ def _check_db(conn, shop_code: str, slots: Slots, active_order_code: str | None,
     rule = cur.fetchone()
     if rule is None:
         return _fail("cannot_deliver")
-    delivery = money(rule["fee_ex_gst"])
-    taxable = goods - discount + delivery
-    gst = money(taxable * Decimal(str(product["gst_rate"])))
-    cgst = money(gst / 2)
-    sgst = gst - cgst
-    total = taxable + gst
+
+    resolved = []
+    held_code = order["order_code"] if order else None
+    for item in wanted:
+        cur.execute(PRODUCT_SQL, (item.product_text.strip().lower(),))
+        product = cur.fetchone()
+        if product is None:
+            return _fail("missing_slot")
+        if product["unit"] != item.unit:
+            return _fail("missing_slot", say={"unit": product["unit"]})
+        resolved.append((item, product, _free_stock(cur, product["product_key"], held_code)))
+
+    source, vendor_key, landed = "warehouse", None, None
+    short = [(item, product) for item, product, free in resolved if free < Decimal(str(item.qty))]
+    if short:
+        if len(resolved) > 1:
+            return _fail("cannot_deliver")
+        item, product = short[0]
+        outcome = _vendor_or_fail(cur, shop, product, Decimal(str(item.qty)), slots.days, order is not None)
+        if isinstance(outcome, CheckResult):
+            return outcome
+        source, vendor_key, landed = outcome
+
+    priced_rows = [
+        {
+            "product_key": product["product_key"],
+            "product_name": product["product_name"],
+            "qty": item.qty,
+            "price_ex_gst": product["price_ex_gst"],
+            "gst_rate": product["gst_rate"],
+        }
+        for item, product, _free in resolved
+    ]
+    totals, lines = price_order(priced_rows, term["discount_pct"], rule["fee_ex_gst"])
+    goods, discount, delivery = totals["goods"], totals["discount"], totals["delivery"]
+    cgst, sgst, total = totals["cgst"], totals["sgst"], totals["total"]
+    first_item, first_product, _free = resolved[0]
 
     if order:
         cur.execute("select full_date from dim_date where date_key = %s", (order["due_date_key"],))
@@ -126,7 +273,6 @@ def _check_db(conn, shop_code: str, slots: Slots, active_order_code: str | None,
     else:
         due = confirm_on + timedelta(days=term["due_days"])
 
-    # 3. Credit. Only credit terms add to receivables.
     if term["kind"] == "credit":
         cur.execute(BALANCE_SQL, (shop["shop_key"], active_order_code, active_order_code))
         balance = Decimal(cur.fetchone()["bal"])
@@ -136,7 +282,6 @@ def _check_db(conn, shop_code: str, slots: Slots, active_order_code: str | None,
                 say={"balance": as_float(balance), "limit": as_float(shop["credit_limit"]), "currency": "INR"},
             )
 
-    # 5. Delivery capacity on the day requested
     delivery_day = confirm_on + timedelta(days=slots.days)
     cur.execute(
         """
@@ -150,56 +295,19 @@ def _check_db(conn, shop_code: str, slots: Slots, active_order_code: str | None,
     if cur.fetchone()["n"] >= rule["capacity_per_day"]:
         return _fail("cannot_deliver")
 
-    # 4. Stock. An amendment may reuse what this order already holds.
-    cur.execute(
-        "select on_hand, reserved from inventory_balance where product_key = %s and warehouse_key = %s",
-        (product["product_key"], WAREHOUSE_KEY),
-    )
-    stock = cur.fetchone()
-    free = Decimal(stock["on_hand"]) - Decimal(stock["reserved"])
-    if order:
-        cur.execute(
-            "select coalesce(sum(qty), 0) as q from fact_order_line where order_code = %s and product_key = %s",
-            (order["order_code"], product["product_key"]),
-        )
-        free += Decimal(cur.fetchone()["q"])
-
-    source, vendor_key, landed = "warehouse", None, None
-    if free < qty:
-        if order:
-            return _fail("not_enough_to_amend")
-        # 6. Vendor path
-        offer = _best_vendor(cur, product["product_key"], qty, slots.days)
-        if offer is None:
-            return _fail("cannot_deliver")
-        # 7. Budget
-        if offer["landed"] > offer["budget"]:
-            cur.execute(
-                "select 1 from fact_manager_review where shop_key = %s and product_key = %s "
-                "and vendor_key = %s and decision is null",
-                (shop["shop_key"], product["product_key"], offer["vendor_key"]),
-            )
-            if cur.fetchone() is None:
-                cur.execute(
-                    "insert into fact_manager_review (shop_key, product_key, vendor_key, landed_cost, approved_max) "
-                    "values (%s, %s, %s, %s, %s)",
-                    (shop["shop_key"], product["product_key"], offer["vendor_key"], offer["landed"], offer["budget"]),
-                )
-            return CheckResult(ok=False, phase="needs_manager", reason="needs_manager")
-        source, vendor_key, landed = "vendor", offer["vendor_key"], offer["landed"]
-
     quote_id = f"q_{uuid4().hex[:12]}"
     cur.execute(
         """
         insert into quote (quote_id, shop_key, product_key, qty, days, term_key, order_code, base_version,
           source, vendor_key, delivery_date_key, due_date_key, goods_ex_gst, discount, delivery_ex_gst,
-          cgst, sgst, total, landed_cost)
-        values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+          cgst, sgst, total, landed_cost, lines)
+        values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         """,
         (
-            quote_id, shop["shop_key"], product["product_key"], qty, slots.days, term["term_key"],
+            quote_id, shop["shop_key"], first_product["product_key"], Decimal(str(first_item.qty)), slots.days, term["term_key"],
             order["order_code"] if order else None, order["version"] if order else None,
             source, vendor_key, _key(delivery_day), _key(due), goods, discount, delivery, cgst, sgst, total, landed,
+            Jsonb(lines),
         ),
     )
 
@@ -209,9 +317,9 @@ def _check_db(conn, shop_code: str, slots: Slots, active_order_code: str | None,
         phase=phase,
         quote_id=quote_id,
         summary=Summary(
-            product_name=product["product_name"],
-            qty=slots.qty,
-            unit=slots.unit,
+            product_name=", ".join(row["product_name"] for row in lines),
+            qty=first_item.qty,
+            unit=first_item.unit,
             days=slots.days,
             shop_name=shop["shop_name"],
         ),

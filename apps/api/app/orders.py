@@ -73,17 +73,58 @@ def _reserve(cur, product_key: int, order_code: str, qty: Decimal, today: int) -
     )
 
 
-def _insert_order(cur, q: dict) -> OrderResult:
+def _quote_lines(q: dict) -> list[dict]:
+    raw = q.get("lines")
+    if isinstance(raw, list) and raw:
+        return list(raw)
+    return [{
+        "product_key": q["product_key"],
+        "qty": q["qty"],
+        "unit_price_ex_gst": None,
+        "discount": q["discount"],
+        "delivery_ex_gst": q["delivery_ex_gst"],
+        "cgst": q["cgst"],
+        "sgst": q["sgst"],
+        "line_total": q["total"],
+    }]
+
+
+def _line_money(row: dict, key: str) -> Decimal:
+    return Decimal(str(row[key]))
+
+
+def _write_line(cur, order_code: str, row: dict, unit_price) -> None:
     cur.execute(
-        "select product_key, price_ex_gst, cost_ex_gst from dim_product where product_key = %s",
-        (q["product_key"],),
+        """
+        insert into fact_order_line (order_code, product_key, qty, unit_price_ex_gst, discount,
+          delivery_ex_gst, cgst, sgst, line_total)
+        values (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+        """,
+        (
+            order_code, int(row["product_key"]), _line_money(row, "qty"), unit_price,
+            _line_money(row, "discount"), _line_money(row, "delivery_ex_gst"),
+            _line_money(row, "cgst"), _line_money(row, "sgst"), _line_money(row, "line_total"),
+        ),
     )
-    product = cur.fetchone()
+
+
+def _insert_order(cur, q: dict) -> OrderResult:
+    lines = _quote_lines(q)
     cur.execute("select code, kind from dim_payment_term where term_key = %s", (q["term_key"],))
     term = cur.fetchone()
-    qty = Decimal(q["qty"])
-    if _stock_free(cur, q["product_key"]) < qty:
-        return OrderResult(ok=False, reason="cannot_deliver")
+    costs: dict[int, Decimal] = {}
+    for row in lines:
+        product_key = int(row["product_key"])
+        cur.execute(
+            "select price_ex_gst, cost_ex_gst from dim_product where product_key = %s",
+            (product_key,),
+        )
+        product = cur.fetchone()
+        costs[product_key] = Decimal(product["cost_ex_gst"])
+        if row.get("unit_price_ex_gst") in (None, ""):
+            row["unit_price_ex_gst"] = product["price_ex_gst"]
+        if _stock_free(cur, product_key) < _line_money(row, "qty"):
+            return OrderResult(ok=False, reason="cannot_deliver")
 
     cur.execute("select nextval('order_code_seq') as n")
     code = f"ORD-{cur.fetchone()['n']}"
@@ -97,24 +138,22 @@ def _insert_order(cur, q: dict) -> OrderResult:
         """,
         (code, q["shop_key"], q["term_key"], today, q["due_date_key"], q["delivery_date_key"], q["days"], status),
     )
-    cur.execute(
-        """
-        insert into fact_order_line (order_code, product_key, qty, unit_price_ex_gst, discount,
-          delivery_ex_gst, cgst, sgst, line_total)
-        values (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-        """,
-        (code, q["product_key"], qty, product["price_ex_gst"], q["discount"], q["delivery_ex_gst"],
-         q["cgst"], q["sgst"], q["total"]),
-    )
-    snapshot = {"qty": float(qty), "total": float(q["total"]), "status": status, "version": 1}
+    qty = Decimal(0)
+    cogs = Decimal(0)
+    for row in lines:
+        product_key = int(row["product_key"])
+        line_qty = _line_money(row, "qty")
+        qty += line_qty
+        cogs += money(costs[product_key] * line_qty)
+        _write_line(cur, code, row, _line_money(row, "unit_price_ex_gst"))
+        _reserve(cur, product_key, code, line_qty, today)
+    snapshot = {"qty": float(qty), "lines": len(lines), "total": float(q["total"]), "status": status, "version": 1}
     cur.execute(
         "insert into fact_order_event (order_code, version, event_type, before_state, after_state) "
         "values (%s, 1, 'created', NULL, %s)",
         (code, Jsonb(snapshot)),
     )
-    _reserve(cur, q["product_key"], code, qty, today)
 
-    cogs = money(Decimal(product["cost_ex_gst"]) * qty)
     goods = Decimal(q["goods_ex_gst"])
     _post(
         cur,
@@ -157,55 +196,88 @@ def _amend_order(cur, q: dict) -> OrderResult:
         return OrderResult(ok=False, reason="cannot_deliver")
 
     cur.execute(
-        "select qty, unit_price_ex_gst, discount, delivery_ex_gst, cgst, sgst, line_total from fact_order_line "
-        "where order_code = %s and product_key = %s for update",
-        (code, q["product_key"]),
+        """
+        select product_key, qty, unit_price_ex_gst, discount, delivery_ex_gst, cgst, sgst, line_total
+        from fact_order_line where order_code = %s for update
+        """,
+        (code,),
     )
-    line = cur.fetchone()
-    cur.execute("select cost_ex_gst from dim_product where product_key = %s", (q["product_key"],))
-    cost = Decimal(cur.fetchone()["cost_ex_gst"])
-
-    old_qty = Decimal(line["qty"])
-    new_qty = Decimal(q["qty"])
-    delta = new_qty - old_qty
+    old_rows = cur.fetchall()
+    if not old_rows:
+        return OrderResult(ok=False, reason="cannot_deliver")
+    new_lines = _quote_lines(q)
+    old = {int(row["product_key"]): row for row in old_rows}
+    fresh = {int(row["product_key"]): row for row in new_lines}
+    costs: dict[int, Decimal] = {}
+    deltas: dict[int, Decimal] = {}
     today = _key(date.today())
-    if delta > 0 and _stock_free(cur, q["product_key"]) < delta:
-        return OrderResult(ok=False, reason="not_enough_to_amend")
+    for product_key in set(old) | set(fresh):
+        cur.execute("select price_ex_gst, cost_ex_gst from dim_product where product_key = %s", (product_key,))
+        product = cur.fetchone()
+        costs[product_key] = Decimal(product["cost_ex_gst"])
+        row = fresh.get(product_key)
+        if row is not None and row.get("unit_price_ex_gst") in (None, ""):
+            row["unit_price_ex_gst"] = product["price_ex_gst"]
+        old_qty = Decimal(old[product_key]["qty"]) if product_key in old else Decimal(0)
+        new_qty = _line_money(row, "qty") if row is not None else Decimal(0)
+        delta = new_qty - old_qty
+        deltas[product_key] = delta
+        if delta > 0 and _stock_free(cur, product_key) < delta:
+            return OrderResult(ok=False, reason="not_enough_to_amend")
 
-    old_goods = money(Decimal(line["unit_price_ex_gst"]) * old_qty)
-    old_total = Decimal(line["line_total"])
+    old_goods = money(sum((Decimal(row["unit_price_ex_gst"]) * Decimal(row["qty"]) for row in old_rows), Decimal(0)))
+    old_total = sum((Decimal(row["line_total"]) for row in old_rows), Decimal(0))
+    old_discount = sum((Decimal(row["discount"]) for row in old_rows), Decimal(0))
+    old_delivery = sum((Decimal(row["delivery_ex_gst"]) for row in old_rows), Decimal(0))
+    old_cgst = sum((Decimal(row["cgst"]) for row in old_rows), Decimal(0))
+    old_sgst = sum((Decimal(row["sgst"]) for row in old_rows), Decimal(0))
     new_version = order["version"] + 1
-    before = {"qty": float(old_qty), "total": float(old_total), "version": order["version"]}
-    after = {"qty": float(new_qty), "total": float(q["total"]), "version": new_version}
+    before = {"lines": len(old_rows), "total": float(old_total), "version": order["version"]}
+    after = {"lines": len(fresh), "total": float(q["total"]), "version": new_version}
 
     cur.execute(
         "update fact_order set version = %s, delivery_date_key = %s, sla_days = %s where order_code = %s",
         (new_version, q["delivery_date_key"], q["days"], code),
     )
-    cur.execute(
-        """
-        update fact_order_line set qty = %s, discount = %s, delivery_ex_gst = %s, cgst = %s, sgst = %s,
-          line_total = %s
-        where order_code = %s and product_key = %s
-        """,
-        (new_qty, q["discount"], q["delivery_ex_gst"], q["cgst"], q["sgst"], q["total"], code, q["product_key"]),
-    )
+    for product_key, row in fresh.items():
+        if product_key in old:
+            cur.execute(
+                """
+                update fact_order_line set qty = %s, unit_price_ex_gst = %s, discount = %s,
+                  delivery_ex_gst = %s, cgst = %s, sgst = %s, line_total = %s
+                where order_code = %s and product_key = %s
+                """,
+                (
+                    _line_money(row, "qty"), _line_money(row, "unit_price_ex_gst"), _line_money(row, "discount"),
+                    _line_money(row, "delivery_ex_gst"), _line_money(row, "cgst"), _line_money(row, "sgst"),
+                    _line_money(row, "line_total"), code, product_key,
+                ),
+            )
+        else:
+            _write_line(cur, code, row, _line_money(row, "unit_price_ex_gst"))
+    for product_key in old:
+        if product_key not in fresh:
+            cur.execute(
+                "delete from fact_order_line where order_code = %s and product_key = %s",
+                (code, product_key),
+            )
+    for product_key, delta in deltas.items():
+        if delta != 0:
+            _reserve(cur, product_key, code, delta, today)
     cur.execute(
         "insert into fact_order_event (order_code, version, event_type, before_state, after_state) "
         "values (%s, %s, 'amended', %s, %s)",
         (code, new_version, Jsonb(before), Jsonb(after)),
     )
-    if delta != 0:
-        _reserve(cur, q["product_key"], code, delta, today)
 
     # Journal the difference only.
     d_goods = Decimal(q["goods_ex_gst"]) - old_goods
-    d_disc = Decimal(q["discount"]) - Decimal(line["discount"])
+    d_disc = Decimal(q["discount"]) - old_discount
     d_total = Decimal(q["total"]) - old_total
-    d_cgst = Decimal(q["cgst"]) - Decimal(line["cgst"])
-    d_sgst = Decimal(q["sgst"]) - Decimal(line["sgst"])
-    d_delivery = Decimal(q["delivery_ex_gst"]) - Decimal(line["delivery_ex_gst"])
-    d_cogs = money(cost * delta)
+    d_cgst = Decimal(q["cgst"]) - old_cgst
+    d_sgst = Decimal(q["sgst"]) - old_sgst
+    d_delivery = Decimal(q["delivery_ex_gst"]) - old_delivery
+    d_cogs = sum((money(costs[product_key] * delta) for product_key, delta in deltas.items()), Decimal(0))
     _post(
         cur,
         today,

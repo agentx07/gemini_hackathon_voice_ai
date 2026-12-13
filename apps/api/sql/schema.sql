@@ -228,6 +228,7 @@ CREATE TABLE quote (
   sgst numeric(14, 2) NOT NULL,
   total numeric(14, 2) NOT NULL,
   landed_cost numeric(14, 2),
+  lines jsonb,
   created_at timestamptz NOT NULL DEFAULT now(),
   consumed_at timestamptz
 );
