@@ -244,8 +244,16 @@ def check_refill(shop_code: str, slots: Slots, active_order_code: str | None, co
 
         result = mock_check(shop_code, slots, active_order_code, confirm_on)
     else:
-        with connect() as conn:
-            result = _check_db(conn, shop_code, slots, active_order_code, confirm_on)
+        try:
+            with connect() as conn:
+                result = _check_db(conn, shop_code, slots, active_order_code, confirm_on)
+        except Exception as exc:
+            from psycopg_pool import PoolTimeout
+
+            if not isinstance(exc, PoolTimeout):
+                raise
+            log_event(logger, "check.busy", shop_code=shop_code)
+            result = _fail("cannot_deliver")
     log_event(
         logger,
         "check.done",

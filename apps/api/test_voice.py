@@ -64,7 +64,7 @@ def test_noisy_clip_is_read_back_until_a_clear_yes():
     from app import turns
     from app.gemini import Heard, HeardItem
 
-    token = turns.open_session("t-nagar")["token"]
+    token = turns.open_session("t-nagar", "karthik")["token"]
     clips = [
         Heard(
             transcript="horn traffic 10 kg akki 2 dina horn",
@@ -132,7 +132,7 @@ def test_a_garbled_transcript_is_asked_again_and_keeps_the_language():
     from app import turns
     from app.gemini import Heard
 
-    token = turns.open_session("t-nagar")["token"]
+    token = turns.open_session("kilpauk", "divya")["token"]
     turns.SESSIONS[token]["language"] = "kn"
     original = turns.hear
     turns.hear = lambda audio, mime, card: Heard(transcript="원두 디나", kind="slots", language="kn", days=1)

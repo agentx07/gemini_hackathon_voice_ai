@@ -7,15 +7,16 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
-from app import chat, live, voice
+from app import live, voice
 from app.main import app
+from test_flow import shop_token
 
 pytestmark = pytest.mark.skipif(not voice.gemini_voice_ready(), reason="no Gemini key")
 client = TestClient(app)
 
 
 def _token(shop="anna-nagar"):
-    return client.post("/v1/sessions", json={"shop_code": shop}).json()["token"]
+    return shop_token(shop)
 
 
 def _collect(ws, until, seconds=25):
@@ -50,8 +51,8 @@ def test_typed_line_runs_the_order_rules_and_streams_spoken_audio():
     assert turn["phase"] == "awaiting_summary_yes"
     assert "10" in turn["reply_text"] and "rice" in turn["reply_text"].lower()
     assert audio > 20000
-    mine = [m for m in chat.MEMORY if m["session_id"] == __import__("app.turns", fromlist=["x"])._session_id(token)]
-    assert [m["role"] for m in mine][:2] == ["shopkeeper", "agent"]  # saved to the chat like any other turn
+    mine = client.get("/v1/shop/orders", params={"token": token}).json()["open_chat"]
+    assert [m["role"] for m in mine][:2] == ["shop", "warehouse"]  # saved to the chat like any other turn
 
 
 def test_real_speech_in_a_mixed_language_gets_a_reply():

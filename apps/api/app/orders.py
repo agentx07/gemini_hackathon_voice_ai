@@ -9,6 +9,7 @@ from datetime import date
 from decimal import Decimal
 
 from psycopg.types.json import Jsonb
+from psycopg_pool import PoolTimeout
 
 from .config import settings
 from .contract import OrderResult
@@ -240,6 +241,50 @@ def _term_code(cur, term_key: int) -> str:
     return cur.fetchone()["code"]
 
 
+def _still_allowed(cur, q: dict) -> OrderResult | None:
+    """Credit and delivery capacity, under row locks, in the same transaction as the write."""
+    cur.execute(
+        "select zone, credit_limit from dim_shop where shop_key = %s for update",
+        (q["shop_key"],),
+    )
+    shop = cur.fetchone()
+    cur.execute("select kind from dim_payment_term where term_key = %s", (q["term_key"],))
+    kind = cur.fetchone()["kind"]
+    if kind == "credit":
+        cur.execute(
+            """
+            select coalesce(sum(j.debit - j.credit), 0) as bal
+            from fact_journal j join dim_account a on a.account_key = j.account_key
+            where a.code = 'AR' and j.shop_key = %s
+              and (%s::text is null or j.order_code is distinct from %s::text)
+            """,
+            (q["shop_key"], q["order_code"], q["order_code"]),
+        )
+        balance = Decimal(cur.fetchone()["bal"])
+        if balance + Decimal(q["total"]) > Decimal(shop["credit_limit"]):
+            return OrderResult(ok=False, reason="credit_limit")
+    cur.execute(
+        "select capacity_per_day from delivery_rules where zone = %s and sla_days = %s for update",
+        (shop["zone"], q["days"]),
+    )
+    rule = cur.fetchone()
+    if rule is None:
+        return OrderResult(ok=False, reason="cannot_deliver")
+    cur.execute(
+        """
+        select count(*) as n from fact_order o
+        join dim_shop s on s.shop_key = o.shop_key
+        where s.zone = %s and o.delivery_date_key = %s
+          and o.status in ('placed', 'awaiting_payment')
+          and (%s::text is null or o.order_code is distinct from %s::text)
+        """,
+        (shop["zone"], q["delivery_date_key"], q["order_code"], q["order_code"]),
+    )
+    if cur.fetchone()["n"] >= rule["capacity_per_day"]:
+        return OrderResult(ok=False, reason="cannot_deliver")
+    return None
+
+
 def _commit_db(shop_code: str, quote_id: str, client_turn_id: str) -> OrderResult:
     with connect() as conn:
         cur = conn.cursor()
@@ -252,14 +297,20 @@ def _commit_db(shop_code: str, quote_id: str, client_turn_id: str) -> OrderResul
         q = cur.fetchone()
         if q is None:
             return OrderResult(ok=False, reason="missing_slot")
+        if q.get("consumed_at") is not None:
+            return OrderResult(ok=False, reason="cannot_deliver")
         cur.execute("select shop_code from dim_shop where shop_key = %s", (q["shop_key"],))
         if cur.fetchone()["shop_code"] != shop_code:
             return OrderResult(ok=False, reason="missing_slot")
         if q["source"] == "vendor":
             raise NotImplementedError("Vaibhav: vendor-sourced orders are quoted but not posted yet.")
 
+        blocked = _still_allowed(cur, q)
+        if blocked is not None:
+            return blocked
         result = _amend_order(cur, q) if q["order_code"] else _insert_order(cur, q)
         if result.ok:
+            cur.execute("update quote set consumed_at = now() where quote_id = %s", (quote_id,))
             cur.execute(
                 "insert into turn_log (client_turn_id, order_code, result) values (%s, %s, %s)",
                 (client_turn_id, result.order_code, Jsonb(result.model_dump())),
@@ -274,7 +325,11 @@ def commit_order(shop_code: str, quote_id: str, client_turn_id: str) -> OrderRes
 
         result = mock_commit(shop_code, quote_id, client_turn_id)
     else:
-        result = _commit_db(shop_code, quote_id, client_turn_id)
+        try:
+            result = _commit_db(shop_code, quote_id, client_turn_id)
+        except PoolTimeout:
+            log_event(logger, "commit.busy", shop_code=shop_code, quote_id=quote_id)
+            return OrderResult(ok=False, reason="cannot_deliver")
     log_event(
         logger,
         "commit.done",

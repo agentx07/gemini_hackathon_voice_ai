@@ -1,13 +1,13 @@
 """One shop turn. Gemini will replace the text parser. The phase rules stay."""
 
-import hashlib
-import hmac
 import logging
 import re
+import threading
 from datetime import date, datetime, timedelta, timezone
 from uuid import uuid4
 
-from . import chat
+from . import auth, chat
+from .auth import Account
 from .config import settings
 from .erp_read import warehouse_name
 from .contract import Slots
@@ -22,16 +22,59 @@ from .understand import CANON_UNIT, canonical_product, classify, days_from_words
 logger = logging.getLogger("app.turns")
 IDLE = timedelta(minutes=settings.session_idle_minutes)
 SESSIONS: dict[str, dict] = {}
-MANAGERS: dict[str, datetime] = {}
+MANAGERS: dict[str, dict] = {}
+OWNERS: dict[str, str] = {}
+_GATE = threading.Lock()
 
 
-def open_session(shop_code: str) -> dict:
-    if shop_code not in ("anna-nagar", "t-nagar", "kilpauk"):
+def open_session(shop_code: str, username: str) -> dict:
+    """Open a till for someone already named on the account list. Tests use this."""
+    account = auth.account_for(username)
+    if account is None or account.role != "shop" or account.shop_code != shop_code:
         raise KeyError(shop_code)
-    token = uuid4().hex
-    SESSIONS[token] = _fresh(shop_code)
-    log_event(logger, "session.open", shop_code=shop_code, token_tail=token[-6:])
-    return {"token": token, "shop_code": shop_code, "phase": "collecting"}
+    return begin(account)
+
+
+def begin(account: Account) -> dict:
+    with _GATE:
+        _release_if_idle(account.username)
+        if account.username in OWNERS:
+            raise auth.AlreadySignedIn()
+        token = uuid4().hex
+        auth.claim(account.username, token)
+        if account.role == "manager":
+            MANAGERS[token] = {"at": _now(), "username": account.username}
+            OWNERS[account.username] = token
+            log_event(logger, "manager.open", token_tail=token[-6:])
+            return {
+                "token": token,
+                "role": "manager",
+                "username": account.username,
+                "display_name": account.display_name,
+                "warehouse_name": warehouse_name(),
+            }
+        state = _fresh(account.shop_code or "")
+        state["token"] = token
+        state["username"] = account.username
+        state["display_name"] = account.display_name
+        state["shop_name"] = account.shop_name
+        SESSIONS[token] = state
+        OWNERS[account.username] = token
+        log_event(logger, "session.open", shop_code=account.shop_code, token_tail=token[-6:])
+        return {
+            "token": token,
+            "role": "shop",
+            "username": account.username,
+            "display_name": account.display_name,
+            "shop_code": account.shop_code,
+            "shop_name": account.shop_name,
+            "phase": "collecting",
+        }
+
+
+def close_session(token: str) -> None:
+    with _GATE:
+        _drop(token)
 
 
 def current_session(token: str) -> dict:
@@ -45,6 +88,9 @@ def new_order(token: str) -> dict:
     fresh = _fresh(shop)
     fresh["token"] = token
     fresh["language"] = language
+    fresh["username"] = state.get("username")
+    fresh["display_name"] = state.get("display_name")
+    fresh["shop_name"] = state.get("shop_name")
     state.clear()
     state.update(fresh)
     SESSIONS[token] = state
@@ -52,29 +98,19 @@ def new_order(token: str) -> dict:
     return _public(state)
 
 
-def open_manager(code: str) -> dict:
-    expected = settings.manager_code.strip()
-    given = code.strip()
-    try:
-        same = bool(expected) and hmac.compare_digest(given, expected)
-    except (TypeError, ValueError):
-        same = False
-    if not same:
-        raise KeyError(code)
-    token = uuid4().hex
-    MANAGERS[token] = _now()
-    log_event(logger, "manager.open", token_tail=token[-6:])
-    return {"token": token, "role": "manager", "warehouse_name": warehouse_name()}
-
-
 def manager_live(token: str) -> bool:
-    opened = MANAGERS.get(token)
-    if opened is None:
+    held = MANAGERS.get(token)
+    if held is None:
         return False
-    if _now() - opened > IDLE:
-        MANAGERS.pop(token, None)
+    if _now() - held["at"] > IDLE:
+        _drop(token)
         return False
-    MANAGERS[token] = _now()
+    held["at"] = _now()
+    try:
+        auth.touch(token)
+    except auth.SessionGone:
+        _drop(token)
+        return False
     return True
 
 
@@ -100,7 +136,7 @@ def take_turn(token: str, text: str, client_turn_id: str, confirm_on: date | Non
     state["transcript_en"] = ""
     reply = _apply(state, kind, text, client_turn_id, confirm_on or date.today())
     state["turns"][client_turn_id] = reply
-    _save_chat(token, state, text, "", state["language"], reply)
+    _keep(state, text, reply)
     log_event(
         logger,
         "turn.done",
@@ -110,36 +146,6 @@ def take_turn(token: str, text: str, client_turn_id: str, confirm_on: date | Non
         order_code=state["order_code"],
     )
     return reply
-
-
-def _save_chat(token: str, state: dict, said: str, said_en: str, said_language: str, reply: dict) -> None:
-    chat.record(
-        session_id=_session_id(token),
-        shop_code=state["shop_code"],
-        order_code=state.get("order_code"),
-        said=said,
-        said_en=said_en,
-        said_language=said_language,
-        reply=reply.get("reply_text", ""),
-        reply_en="",
-        reply_language=reply.get("language", "en"),
-        phase=reply.get("phase"),
-    )
-
-
-def _session_id(token: str) -> str:
-    return hashlib.sha1(token.encode()).hexdigest()[:16]
-
-
-def chat_for(token: str) -> list[dict]:
-    _live(token)
-    return chat.for_session(_session_id(token))
-
-
-def chat_for_manager(token: str, shop_code: str | None, order_code: str | None, limit: int) -> list[dict]:
-    if not manager_live(token):
-        raise KeyError(token)
-    return chat.for_manager(shop_code, order_code, limit)
 
 
 def take_audio_turn(token: str, audio: bytes, mime_type: str, client_turn_id: str, confirm_on: date | None = None) -> dict:
@@ -158,11 +164,13 @@ def take_audio_turn(token: str, audio: bytes, mime_type: str, client_turn_id: st
         log_event(logger, "turn.unheard", shop_code=state["shop_code"], code=exc.code)
         reply = _reply(state, line(state.get("language", "en"), "unheard"))
         state["turns"][client_turn_id] = reply
+        _keep(state, "", reply)
         return reply
     except Exception:
         logger.exception("gemini.failed")
         reply = _reply(state, line(state.get("language", "en"), "unheard"))
         state["turns"][client_turn_id] = reply
+        _keep(state, "", reply)
         return reply
 
     if _garbled(heard.transcript):
@@ -194,7 +202,7 @@ def take_audio_turn(token: str, audio: bytes, mime_type: str, client_turn_id: st
             slots = read_slots(heard.transcript, slots)
         reply = _fill_slots(state, slots, client_turn_id, day)
     state["turns"][client_turn_id] = reply
-    _save_chat(token, state, heard.transcript, heard.english, state["language"], reply)
+    _keep(state, heard.transcript or "", reply, heard.english)
     log_event(logger, "turn.done", shop_code=state["shop_code"], from_phase=before, phase=state["phase"], order_code=state["order_code"])
     return reply
 
@@ -504,6 +512,7 @@ def _fresh(shop_code: str) -> dict:
         "slots": Slots(),
         "quote_id": None,
         "order_code": None,
+        "conversation_id": chat.open_thread(shop_code),
         "language": "en",
         "transcript": "",
         "money": None,
@@ -514,20 +523,68 @@ def _fresh(shop_code: str) -> dict:
     }
 
 
+def _keep(state: dict, shop_said: str, reply: dict, shop_said_en: str = "") -> None:
+    """Write the shop line and the warehouse line. A failed write does not undo the order."""
+    try:
+        conversation_id = state.get("conversation_id")
+        language = reply.get("language") or state.get("language", "en")
+        phase = reply.get("phase") or state.get("phase") or ""
+        shop_language = state.get("language", language)
+        chat.append(conversation_id, "shop", shop_said, shop_language, phase, body_en=shop_said_en)
+        chat.append(conversation_id, "warehouse", reply.get("reply_text") or "", language, phase)
+        chat.attach(conversation_id, state.get("order_code"))
+    except Exception:
+        logger.exception("chat.keep_failed")
+
+
+def _release_if_idle(username: str) -> None:
+    token = OWNERS.get(username)
+    if not token:
+        return
+    if token in SESSIONS and _now() - SESSIONS[token]["last_active"] > IDLE:
+        _drop(token)
+    elif token in MANAGERS and _now() - MANAGERS[token]["at"] > IDLE:
+        _drop(token)
+
+
+def _drop(token: str) -> None:
+    state = SESSIONS.pop(token, None)
+    held = MANAGERS.pop(token, None)
+    username = None
+    if state is not None:
+        username = state.get("username")
+    elif held is not None:
+        username = held.get("username")
+    if username and OWNERS.get(username) == token:
+        OWNERS.pop(username, None)
+    auth.release(token)
+
+
 def _live(token: str) -> dict:
     state = SESSIONS.get(token)
     if state is None:
         raise KeyError(token)
     if _now() - state["last_active"] > IDLE:
+        _drop(token)
         raise TimeoutError(token)
+    state["last_active"] = _now()
+    try:
+        auth.touch(token)
+    except auth.SessionGone:
+        _drop(token)
+        raise KeyError(token) from None
     return state
 
 
 def _public(state: dict) -> dict:
     return {
         "shop_code": state["shop_code"],
+        "shop_name": state.get("shop_name"),
+        "display_name": state.get("display_name"),
+        "username": state.get("username"),
         "phase": state["phase"],
         "order_code": state["order_code"],
+        "conversation_id": state.get("conversation_id"),
         "slots": state["slots"].model_dump(),
     }
 

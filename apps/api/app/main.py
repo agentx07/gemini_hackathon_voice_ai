@@ -1,4 +1,5 @@
 import logging
+import threading
 import time
 from datetime import date
 from pathlib import Path
@@ -10,16 +11,35 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import live, turns, voice
+from . import auth, chat, live, signup, turns, voice
+from .india import gstin_examples
 from .config import settings
 from .gemini import GeminiNotConfigured
-from .erp_read import books
+from .erp_read import books, shop_history
 from .logging_config import configure_logging, log_event, request_id_var
 
 configure_logging(settings.log_level)
 logger = logging.getLogger("app.http")
 
+def _retain_chat() -> None:
+    while True:
+        try:
+            removed = chat.purge()
+            if removed:
+                log_event(logger, "chat.purged", removed=removed)
+        except Exception:
+            logger.exception("chat.purge_failed")
+        time.sleep(24 * 60 * 60)
+
+
 app = FastAPI(title="Shop refill")
+
+
+@app.on_event("startup")
+def _start_chat_retention() -> None:
+    threading.Thread(target=_retain_chat, name="chat-retention", daemon=True).start()
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origin_list,
@@ -59,16 +79,14 @@ async def not_built(request: Request, exc: NotImplementedError):
     return JSONResponse(status_code=501, content={"detail": str(exc)})
 
 
-class SessionIn(BaseModel):
-    shop_code: str
-
-
 class TokenIn(BaseModel):
     token: str
 
 
-class ManagerIn(BaseModel):
-    code: str
+class LoginIn(BaseModel):
+    username: str
+    password: str
+    screen: str
 
 
 class TurnIn(BaseModel):
@@ -82,6 +100,23 @@ class SpeakIn(BaseModel):
     token: str
     text: str
     language: str = "en"
+
+
+class SignupIn(BaseModel):
+    display_name: str
+    username: str
+    password: str
+    email: str
+    shop_name: str
+    gstin: str
+    street: str
+    state: str
+    area: str
+
+
+class VerifyIn(BaseModel):
+    pending_id: str
+    code: str
 
 
 @app.get("/health")
@@ -99,12 +134,59 @@ def health():
     }
 
 
-@app.post("/v1/sessions")
-def create_session(body: SessionIn):
+@app.get("/v1/states")
+def india_states():
+    return {"country": "India", "states": signup.state_names(), "gstin_examples": gstin_examples()}
+
+
+@app.get("/v1/places")
+def india_places(state: str, q: str, request: Request):
+    host = request.client.host if request.client else ""
     try:
-        return turns.open_session(body.shop_code)
-    except KeyError:
-        raise HTTPException(status_code=404, detail="Unknown shop") from None
+        return {"areas": signup.areas(state, q, host)}
+    except signup.SignupError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.detail) from None
+
+
+@app.post("/v1/signup")
+def signup_start(body: SignupIn, request: Request):
+    host = request.client.host if request.client else ""
+    try:
+        return signup.start(body.model_dump(), host)
+    except signup.SignupError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.detail) from None
+
+
+@app.post("/v1/signup/verify")
+def signup_verify(body: VerifyIn):
+    try:
+        return signup.verify(body.pending_id, body.code)
+    except signup.SignupError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.detail) from None
+
+
+@app.post("/v1/login")
+def login(body: LoginIn):
+    if body.screen not in ("shop", "books"):
+        raise HTTPException(status_code=422, detail="Choose the till or the books.")
+    try:
+        account = auth.verify(body.username, body.password)
+    except auth.BadLogin:
+        raise HTTPException(status_code=401, detail="Those details are not recognised.") from None
+    if body.screen == "shop" and account.role != "shop":
+        raise HTTPException(status_code=403, detail="This sign-in is for the books.")
+    if body.screen == "books" and account.role != "manager":
+        raise HTTPException(status_code=403, detail="This sign-in is for the till.")
+    try:
+        return turns.begin(account)
+    except auth.AlreadySignedIn:
+        raise HTTPException(status_code=409, detail="This user is already signed in.") from None
+
+
+@app.post("/v1/logout")
+def logout(body: TokenIn):
+    turns.close_session(body.token)
+    return {"ok": True}
 
 
 @app.get("/v1/sessions/current")
@@ -127,12 +209,17 @@ def another_order(body: TokenIn):
         raise HTTPException(status_code=401, detail="Idle for 30 minutes. Tap the shop again") from None
 
 
-@app.post("/v1/manager")
-def manager_session(body: ManagerIn):
+@app.get("/v1/shop/orders")
+def shop_orders(token: str):
     try:
-        return turns.open_manager(body.code)
+        state = turns.current_session(token)
     except KeyError:
-        raise HTTPException(status_code=401, detail="That manager code is not recognised") from None
+        raise HTTPException(status_code=401, detail="Tap the shop again") from None
+    except TimeoutError:
+        raise HTTPException(status_code=401, detail="Idle for 30 minutes. Tap the shop again") from None
+    history = shop_history(state["shop_code"])
+    history["open_chat"] = chat.for_thread(state.get("conversation_id"), state["shop_code"])
+    return history
 
 
 @app.get("/v1/erp")
@@ -140,6 +227,15 @@ def erp_snapshot(token: str | None = None):
     if not token or not turns.manager_live(token):
         raise HTTPException(status_code=401, detail="Manager code required")
     return books()
+
+
+@app.get("/v1/erp/chat")
+def erp_chat(token: str | None = None, order_code: str = ""):
+    if not token or not turns.manager_live(token):
+        raise HTTPException(status_code=401, detail="Manager code required")
+    if not order_code:
+        raise HTTPException(status_code=400, detail="Order code required")
+    return {"order_code": order_code, "chat_days": chat.KEEP_DAYS, "messages": chat.for_order(order_code)}
 
 
 @app.post("/v1/turns")
@@ -203,24 +299,6 @@ def speak_stream(body: SpeakIn):
 @app.websocket("/v1/live")
 async def live_voice(ws: WebSocket, token: str):
     await live.serve(ws, token)
-
-
-@app.get("/v1/chat")
-def my_chat(token: str):
-    try:
-        return {"messages": turns.chat_for(token)}
-    except KeyError:
-        raise HTTPException(status_code=401, detail="Tap the shop again") from None
-    except TimeoutError:
-        raise HTTPException(status_code=401, detail="Idle for 30 minutes. Tap the shop again") from None
-
-
-@app.get("/v1/chat/manager")
-def manager_chat(token: str, shop_code: str | None = None, order_code: str | None = None, limit: int = 200):
-    try:
-        return {"messages": turns.chat_for_manager(token, shop_code, order_code, limit)}
-    except KeyError:
-        raise HTTPException(status_code=401, detail="Manager code required") from None
 
 
 @app.on_event("startup")

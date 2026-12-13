@@ -3,6 +3,8 @@
 .env.local
 .env.*.local
 !.env.example
+apps/api/local_accounts.json
+production-steps.md
 
 # Python
 .venv/

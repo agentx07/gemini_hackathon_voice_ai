@@ -3,6 +3,7 @@
 .env
 .env.*
 !.env.example
+apps/api/local_accounts.json
 **/node_modules
 **/dist
 **/__pycache__

@@ -1,6 +1,8 @@
 """Proves the two yeses, the credit block, and the same-order update."""
 
+import json
 from datetime import date
+from pathlib import Path
 
 from fastapi.testclient import TestClient
 
@@ -8,6 +10,49 @@ from app.main import app
 
 client = TestClient(app)
 DAY = "2026-12-05"
+
+_ACCOUNTS = {
+    row["username"]: row["password"]
+    for row in json.loads((Path(__file__).parent / "local_accounts.json").read_text(encoding="utf-8"))
+    if row.get("password")
+}
+HELD: dict[str, str] = {}
+SHOP_USER = {
+    "anna-nagar": "meena",
+    "t-nagar": "karthik",
+    "kilpauk": "divya",
+}
+
+
+def shop_token(shop_code: str) -> str:
+    username = SHOP_USER[shop_code]
+    password = _ACCOUNTS[username]
+    previous = HELD.get(username)
+    if previous:
+        client.post("/v1/logout", json={"token": previous})
+    response = client.post(
+        "/v1/login",
+        json={"username": username, "password": password, "screen": "shop"},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["shop_code"] == shop_code
+    HELD[username] = body["token"]
+    return body["token"]
+
+
+def manager_token() -> str:
+    previous = HELD.get("arun")
+    if previous:
+        client.post("/v1/logout", json={"token": previous})
+    response = client.post(
+        "/v1/login",
+        json={"username": "arun", "password": _ACCOUNTS["arun"], "screen": "books"},
+    )
+    assert response.status_code == 200, response.text
+    token = response.json()["token"]
+    HELD["arun"] = token
+    return token
 
 
 def say(token: str, text: str, turn: str) -> dict:
@@ -20,7 +65,7 @@ def say(token: str, text: str, turn: str) -> dict:
 
 
 def test_anna_nagar_is_blocked_before_a_price_yes():
-    token = client.post("/v1/sessions", json={"shop_code": "anna-nagar"}).json()["token"]
+    token = shop_token("anna-nagar")
     summary = say(token, "Mujhe 10 kg rice kal tak chahiye", "a1")
     assert summary["phase"] == "awaiting_summary_yes"
     assert summary["language"] == "hi"
@@ -35,7 +80,7 @@ def test_anna_nagar_is_blocked_before_a_price_yes():
 
 
 def test_t_nagar_cod_then_update_same_order():
-    token = client.post("/v1/sessions", json={"shop_code": "t-nagar"}).json()["token"]
+    token = shop_token("t-nagar")
     summary = say(token, "I want 10 kg rice within 2 days", "t1")
     assert summary["phase"] == "awaiting_summary_yes"
     assert "10 kg rice" in summary["reply_text"]
@@ -69,7 +114,7 @@ def test_t_nagar_cod_then_update_same_order():
 
 
 def test_same_breath_correction_does_not_check_early():
-    token = client.post("/v1/sessions", json={"shop_code": "t-nagar"}).json()["token"]
+    token = shop_token("t-nagar")
     heard = say(token, "10 kg nahi 20 kg rice kal tak", "c1")
     assert heard["phase"] == "awaiting_summary_yes"
     assert "20" in heard["reply_text"]
@@ -78,7 +123,7 @@ def test_same_breath_correction_does_not_check_early():
 
 
 def test_unclear_yes_stays_on_the_quote():
-    token = client.post("/v1/sessions", json={"shop_code": "t-nagar"}).json()["token"]
+    token = shop_token("t-nagar")
     say(token, "I want 10 kg rice within 2 days", "u1")
     quote = say(token, "confirm", "u2")
     assert quote["phase"] == "quoted"
@@ -95,7 +140,7 @@ def test_unclear_yes_stays_on_the_quote():
 
 
 def test_tamil_summary_uses_tamil():
-    token = client.post("/v1/sessions", json={"shop_code": "t-nagar"}).json()["token"]
+    token = shop_token("t-nagar")
     summary = say(token, "10 kg அரிசி நாளைக்கு", "ta1")
     assert summary["phase"] == "awaiting_summary_yes"
     assert summary["language"] == "ta"
@@ -104,7 +149,7 @@ def test_tamil_summary_uses_tamil():
 
 
 def test_several_items_and_a_note_stay_on_one_order():
-    token = client.post("/v1/sessions", json={"shop_code": "kilpauk"}).json()["token"]
+    token = shop_token("kilpauk")
     summary = say(token, "10 kg rice, 5 kg dal and 2 litre oil within 2 days. Please pack the rice tight", "m1")
     assert summary["phase"] == "awaiting_summary_yes"
     assert "10 kg rice" in summary["reply_text"]
@@ -131,7 +176,7 @@ def test_several_items_and_a_note_stay_on_one_order():
 
 
 def test_yes_and_repeat_stay_in_the_speakers_language():
-    hindi = client.post("/v1/sessions", json={"shop_code": "t-nagar"}).json()["token"]
+    hindi = shop_token("t-nagar")
     summary = say(hindi, "Mujhe 10 kg chawal 2 din mein chahiye", "h1")
     assert summary["language"] == "hi"
     assert "सही है?" in summary["reply_text"]
@@ -153,7 +198,7 @@ def test_yes_and_repeat_stay_in_the_speakers_language():
     assert "US" not in added["reply_text"]
     assert {item["product"] for item in added["card"]["lines"]} == {"rice", "dal"}
 
-    tamil = client.post("/v1/sessions", json={"shop_code": "t-nagar"}).json()["token"]
+    tamil = shop_token("t-nagar")
     heard = say(tamil, "10 kg அரிசி 2 naal la", "s1")
     assert heard["language"] == "ta"
     assert "சரியா?" in heard["reply_text"]
@@ -187,13 +232,13 @@ def test_shopkeeper_can_speak_any_language():
         ("10 kg బియ్యం 2 రోజులు", "te", "సరేనా?"),
     ]
     for text, language, marker in samples:
-        token = client.post("/v1/sessions", json={"shop_code": "t-nagar"}).json()["token"]
+        token = shop_token("t-nagar")
         summary = say(token, text, f"lang-{language}-{marker[:2]}")
         assert summary["language"] == language, (text, summary["language"], summary["reply_text"])
         assert summary["phase"] == "awaiting_summary_yes", (text, summary["phase"], summary["reply_text"])
         assert marker in summary["reply_text"], (text, summary["reply_text"])
         assert "928.20" not in summary["reply_text"]
-    token = client.post("/v1/sessions", json={"shop_code": "t-nagar"}).json()["token"]
+    token = shop_token("t-nagar")
     summary = say(token, "mane 10 kg chokha 2 divas ma joie", "gu-stay-1")
     agreed = say(token, "okay", "gu-stay-2")
     assert agreed["language"] == "gu"
@@ -203,7 +248,7 @@ def test_shopkeeper_can_speak_any_language():
 
 
 def test_new_order_starts_again_for_the_same_shop():
-    token = client.post("/v1/sessions", json={"shop_code": "t-nagar"}).json()["token"]
+    token = shop_token("t-nagar")
     say(token, "I want 10 kg rice within 2 days", "n1")
     say(token, "confirm", "n2")
     placed = say(token, "confirm", "n3")
@@ -215,21 +260,43 @@ def test_new_order_starts_again_for_the_same_shop():
     assert fresh.json()["order_code"] is None
 
 
-def test_books_need_the_manager_code():
-    shop = client.post("/v1/sessions", json={"shop_code": "t-nagar"}).json()["token"]
+def test_books_need_the_manager_sign_in():
+    shop = shop_token("t-nagar")
     assert client.get("/v1/erp").status_code == 401
     assert client.get("/v1/erp", params={"token": shop}).status_code == 401
-    assert client.post("/v1/manager", json={"code": "nope"}).status_code == 401
-    opened = client.post("/v1/manager", json={"code": "desk-4821"})
-    assert opened.status_code == 200
-    assert opened.json()["warehouse_name"] == "Chennai warehouse"
-    body = client.get("/v1/erp", params={"token": opened.json()["token"]}).json()
-    assert body["warehouse_name"] == "Chennai warehouse"
+    assert client.post("/v1/login", json={"username": "arun", "password": "nope", "screen": "books"}).status_code == 401
+    assert client.post(
+        "/v1/login",
+        json={"username": "meena", "password": _ACCOUNTS["meena"], "screen": "books"},
+    ).status_code == 403
+    opened = manager_token()
+    body = client.get("/v1/erp", params={"token": opened}).json()
+    assert body["warehouse_name"] == "Mandi House"
     assert any(row["account_code"] == "AR" and row["balance"] > 0 for row in body["accounts"])
 
 
+def test_one_person_one_session_and_the_shop_can_see_past_orders():
+    token = shop_token("t-nagar")
+    listed = client.get("/v1/shop/orders", params={"token": token})
+    assert listed.status_code == 200
+    assert any(row["order_code"] == "ORD-1025" for row in listed.json()["orders"])
+    again = client.post(
+        "/v1/login",
+        json={"username": "karthik", "password": _ACCOUNTS["karthik"], "screen": "shop"},
+    )
+    assert again.status_code == 409
+    other = client.post(
+        "/v1/login",
+        json={"username": "leela", "password": _ACCOUNTS["leela"], "screen": "shop"},
+    )
+    assert other.status_code == 200
+    assert other.json()["shop_code"] == "anna-nagar"
+    assert client.get("/v1/sessions/current", params={"token": token}).status_code == 200
+    client.post("/v1/logout", json={"token": other.json()["token"]})
+
+
 def test_erp_shows_accounts_orders_and_journal():
-    token = client.post("/v1/manager", json={"code": "desk-4821"}).json()["token"]
+    token = manager_token()
     body = client.get("/v1/erp", params={"token": token}).json()
     assert any(row["account_code"] == "AR" and row["balance"] > 0 for row in body["accounts"])
     order = next(row for row in body["orders"] if row["order_code"] == "ORD-1025")
@@ -238,6 +305,35 @@ def test_erp_shows_accounts_orders_and_journal():
     history = [event for event in body["events"] if event["order_code"] == "ORD-1025"]
     assert [event["event_type"] for event in history] == ["created", "amended"]
     assert any(line["order_code"] == "ORD-1025" and line["memo"] == "Amendment" for line in body["journal"])
+
+
+def test_chat_belongs_to_the_shop_and_expires_without_the_order():
+    from datetime import datetime, timedelta, timezone
+
+    from app import chat
+
+    token = shop_token("t-nagar")
+    listed = client.get("/v1/shop/orders", params={"token": token})
+    assert listed.status_code == 200
+    order = next(row for row in listed.json()["orders"] if row["order_code"] == "ORD-1025")
+    assert any(line["role"] == "shop" and "I want 10 kg rice within 2 days" in line["body"] for line in order["chat"])
+    assert sum(1 for line in order["chat"] if "ORD-1025 is placed" in line["body"]) == 1
+    other = shop_token("kilpauk")
+    foreign = client.get("/v1/shop/orders", params={"token": other}).json()
+    leaked = [line["body"] for row in foreign["orders"] for line in row.get("chat") or []]
+    assert not any("I want 10 kg rice within 2 days" in text for text in leaked)
+    assert client.get("/v1/erp/chat", params={"order_code": "ORD-1025"}).status_code == 401
+    assert client.get("/v1/erp/chat", params={"token": other, "order_code": "ORD-1025"}).status_code == 401
+    desk = manager_token()
+    seen = client.get("/v1/erp/chat", params={"token": desk, "order_code": "ORD-1025"})
+    assert seen.status_code == 200
+    assert any("I want 10 kg rice within 2 days" in line["body"] for line in seen.json()["messages"])
+    chat.stamp_order("ORD-1025", datetime.now(timezone.utc) - timedelta(days=31))
+    kept = client.get("/v1/shop/orders", params={"token": shop_token("t-nagar")}).json()
+    row = next(item for item in kept["orders"] if item["order_code"] == "ORD-1025")
+    assert row["chat"] == []
+    gone = client.get("/v1/erp/chat", params={"token": manager_token(), "order_code": "ORD-1025"}).json()
+    assert gone["messages"] == []
 
 
 if __name__ == "__main__":
@@ -250,6 +346,8 @@ if __name__ == "__main__":
     test_yes_and_repeat_stay_in_the_speakers_language()
     test_shopkeeper_can_speak_any_language()
     test_new_order_starts_again_for_the_same_shop()
-    test_books_need_the_manager_code()
+    test_books_need_the_manager_sign_in()
+    test_one_person_one_session_and_the_shop_can_see_past_orders()
     test_erp_shows_accounts_orders_and_journal()
+    test_chat_belongs_to_the_shop_and_expires_without_the_order()
     print("flow ok", date.today().isoformat())

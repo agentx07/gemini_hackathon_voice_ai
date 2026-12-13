@@ -1,4 +1,7 @@
-import { useEffect, useRef, useState, type PointerEvent } from "react";
+import { useEffect, useRef, useState, type PointerEvent, type ReactNode } from "react";
+import { ChatThread, withEnglish, type ChatLine } from "../chat";
+import { GoodsPhoto, GoodsStrip } from "../goods";
+import { SignupPanel } from "./SignupPanel";
 
 type Money = {
   goods_ex_gst: number;
@@ -37,21 +40,6 @@ type Card = {
   limit: number | null;
 };
 
-export type Msg = {
-  role: "shopkeeper" | "agent";
-  text: string;
-  text_en: string;
-  language: string;
-  at: string;
-};
-
-// Native words first, then the English in brackets when the language is not English.
-export function withEnglish(text: string, english: string | undefined, language: string | undefined) {
-  const en = (english ?? "").trim();
-  if (!en || language === "en" || en.toLowerCase() === text.trim().toLowerCase()) return text;
-  return `${text} (${en})`;
-}
-
 type Turn = {
   reply_text: string;
   phase: string;
@@ -66,17 +54,9 @@ const SHOPS = [
   { code: "anna-nagar", label: "Anna Nagar" },
   { code: "t-nagar", label: "T Nagar" },
   { code: "kilpauk", label: "Kilpauk" },
+  { code: "adyar", label: "Adyar" },
+  { code: "velachery", label: "Velachery" },
 ];
-
-const CODES: Record<string, string> = {
-  "anna-nagar": "anna-nagar",
-  annanagar: "anna-nagar",
-  "anna nagar": "anna-nagar",
-  "t-nagar": "t-nagar",
-  tnagar: "t-nagar",
-  "t nagar": "t-nagar",
-  kilpauk: "kilpauk",
-};
 
 const TERMS: Record<string, string> = {
   COD: "Cash on delivery",
@@ -200,21 +180,44 @@ function shopBy(code: string | null) {
   return SHOPS.find((item) => item.code === code) ?? null;
 }
 
+function Frame({ children }: { children: ReactNode }) {
+  return (
+    <div className="stage">
+      <aside className="stage-story">
+        <p className="role">For the shop</p>
+        <h2>The warehouse, on the counter.</h2>
+        <p>One button. Say the refill.</p>
+        <GoodsStrip />
+      </aside>
+      {children}
+    </div>
+  );
+}
+
 export function ShopScreen() {
   const [shop, setShop] = useState<string | null>(null);
   const [token, setToken] = useState<string | null>(null);
   const [ready, setReady] = useState(false);
-  const [text, setText] = useState("I want 10 kg rice within 2 days");
-  const [reply, setReply] = useState("Choose the shop for this till.");
+  const [text, setText] = useState("");
+  const [reply, setReply] = useState("Sign in, then hold the button and talk.");
   const [heard, setHeard] = useState("");
-  const [messages, setMessages] = useState<Msg[]>([]);
   const [phase, setPhase] = useState("locked");
   const [card, setCard] = useState<Card | null>(null);
   const [busy, setBusy] = useState(false);
   const [listening, setListening] = useState(false);
   const [notice, setNotice] = useState("");
   const [language, setLanguage] = useState("en");
-  const [code, setCode] = useState("");
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [who, setWho] = useState("");
+  const [shopName, setShopName] = useState("");
+  const [panel, setPanel] = useState<"home" | "login" | "signup">("home");
+  const [doneNote, setDoneNote] = useState("");
+  const [history, setHistory] = useState<{ order_code: string; status: string; total: number; lines: { product: string; qty: number; unit: string }[]; chat?: ChatLine[] }[]>([]);
+  const [openChat, setOpenChat] = useState<ChatLine[]>([]);
+  const [openOrder, setOpenOrder] = useState<string | null>(null);
+  const [takingOrder, setTakingOrder] = useState(false);
+  const [chatDays, setChatDays] = useState(30);
   const recorder = useRef<MediaRecorder | null>(null);
   const chunks = useRef<Blob[]>([]);
   const started = useRef(0);
@@ -223,7 +226,7 @@ export function ShopScreen() {
   const queued = useRef<AudioBufferSourceNode[]>([]);
   const micStream = useRef<MediaStream | null>(null);
   // Gemini's voice has no speed setting, so it is sped up here. Pitch rises a little with speed.
-  const [speed, setSpeed] = useState(() => Number(localStorage.getItem("refill_speed")) || 1.15);
+  const [speed, setSpeed] = useState(() => Math.min(Number(localStorage.getItem("refill_speed")) || 1.15, 1.15));
   const speedRef = useRef(speed);
   speedRef.current = speed;
   const liveWs = useRef<WebSocket | null>(null);
@@ -234,24 +237,27 @@ export function ShopScreen() {
 
   useEffect(() => {
     const saved = localStorage.getItem("refill_token");
-    const savedShop = localStorage.getItem("refill_shop");
-    if (!saved || !savedShop) return;
-    fetch(`/v1/sessions/current?token=${saved}`)
+    localStorage.removeItem("refill_token");
+    localStorage.removeItem("refill_shop");
+    if (!saved) return;
+    void fetch("/v1/logout", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: saved }),
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!token || !ready) return;
+    fetch(`/v1/shop/orders?token=${token}`)
       .then((response) => (response.ok ? response.json() : null))
       .then((body) => {
-        if (!body) {
-          localStorage.removeItem("refill_token");
-          localStorage.removeItem("refill_shop");
-          return;
-        }
-        setToken(saved);
-        setShop(savedShop);
-        setPhase(body.phase);
-        loadChat(saved);
-        setReply(`${shopBy(savedShop)?.label ?? "This shop"} is still signed in on this till.`);
+        if (body?.orders) setHistory(body.orders);
+        setOpenChat(body?.open_chat ?? []);
+        if (body?.chat_days) setChatDays(body.chat_days);
       })
       .catch(() => undefined);
-  }, []);
+  }, [token, ready, phase]);
 
   useEffect(() => {
     if (!token || phase !== "needs_manager") return;
@@ -393,21 +399,24 @@ export function ShopScreen() {
     localStorage.removeItem("refill_shop");
     setToken(null);
     setShop(null);
+    setShopName("");
+    setWho("");
+    setHistory([]);
     setReady(false);
+    setPanel("home");
     setCard(null);
     setHeard("");
-    setMessages([]);
     setPhase("locked");
     setLanguage("en");
     setReply(message);
   }
 
-  function loadChat(sessionToken: string | null = token) {
-    if (!sessionToken) return;
-    fetch(`/v1/chat?token=${sessionToken}`)
+  function loadChat() {
+    if (!token) return;
+    fetch(`/v1/shop/orders?token=${token}`)
       .then((response) => (response.ok ? response.json() : null))
       .then((body) => {
-        if (body?.messages) setMessages(body.messages as Msg[]);
+        if (body) setOpenChat(body.open_chat ?? []);
       })
       .catch(() => undefined);
   }
@@ -546,50 +555,63 @@ export function ShopScreen() {
     loadChat();
     window.setTimeout(loadChat, 2500); // the English line for the reply is added a moment later
     setPhase(body.phase);
+    if (body.phase === "placed") setTakingOrder(false);
     if (body.card) setCard(body.card);
     setNotice("");
     if (body.reply_text && speakIt) speak(body);
   }
 
-  async function choose(code: string) {
+  async function signIn(nextUsername = username, nextPassword = password) {
+    unlockAudio();
     setNotice("");
-    const response = await fetch("/v1/sessions", {
+    const response = await fetch("/v1/login", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ shop_code: code }),
+      body: JSON.stringify({ username: nextUsername.trim(), password: nextPassword, screen: "shop" }),
     });
+    if (response.status === 409) {
+      setNotice("This user is already signed in.");
+      return;
+    }
+    if (response.status === 403) {
+      setNotice("This sign-in is for the books.");
+      return;
+    }
     if (!response.ok) {
-      setNotice("That shop is not on this till.");
+      setNotice("Those details are not recognised.");
       return;
     }
     const body = await response.json();
     localStorage.setItem("refill_token", body.token);
-    localStorage.setItem("refill_shop", code);
+    localStorage.setItem("refill_shop", body.shop_code);
     setToken(body.token);
-    setShop(code);
+    setShop(body.shop_code);
+    setShopName(body.shop_name || "");
+    setWho(body.display_name || "");
+    setDoneNote("");
+    setPassword("");
     setPhase(body.phase);
+    setTakingOrder(false);
+    setText("");
+    setOpenChat([]);
     setCard(null);
     setHeard("");
-    setMessages([]);
     setReady(true);
-    setReply("Hold the button and say the whole order. Rice, dal, oil, whatever you need.");
-  }
-
-  function signIn() {
-    unlockAudio();
-    const match = CODES[code.trim().toLowerCase()];
-    if (!match) {
-      setNotice("That shop code is not on this till.");
-      return;
-    }
-    void choose(match);
+    setReply("Press New order when you want a refill.");
   }
 
   function signOut() {
     releaseMic();
     stopLive();
     stopTalking();
-    lock("This till is logged out. Choose the shop again.");
+    if (token) {
+      void fetch("/v1/logout", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token }),
+      });
+    }
+    lock("This till is logged out. Sign in again.");
   }
 
   async function startAnother() {
@@ -605,9 +627,15 @@ export function ShopScreen() {
       return;
     }
     if (!response.ok) return;
+    const body = await response.json();
+    setText("");
+    setOpenChat([]);
+    setOpenOrder(null);
     setCard(null);
     setHeard("");
-    setPhase("collecting");
+    setNotice("");
+    setTakingOrder(true);
+    setPhase(body.phase || "collecting");
     setReply(language === "hi" ? "नया ऑर्डर बोलिए." : language === "ta" ? "புதிய ஆர்டர் சொல்லுங்கள்." : "Say the next order.");
   }
 
@@ -695,16 +723,23 @@ export function ShopScreen() {
 
   async function sendText() {
     unlockAudio();
-    if (!token || busy || !text.trim()) return;
+    const line = text.trim();
+    if (!token || busy || !line) return;
+    setText("");
     setBusy(true);
     const response = await fetch("/v1/turns", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ token, text, client_turn_id: crypto.randomUUID() }),
+      body: JSON.stringify({ token, text: line, client_turn_id: crypto.randomUUID() }),
     });
     setBusy(false);
     if (response.status === 401) {
+      setText(line);
       lock("The till slept for 30 minutes. Sign in again.");
+      return;
+    }
+    if (!response.ok) {
+      setText(line);
       return;
     }
     applyTurn((await response.json()) as Turn);
@@ -715,49 +750,101 @@ export function ShopScreen() {
 
   if (!ready) {
     return (
+      <Frame>
       <main className="phone splash-page">
-        <section className="splash">
+        <section className={panel === "home" ? "splash" : "splash tall"}>
           <span className="logo">R</span>
+          <p className="role">Shop</p>
           <h1>Say the order. The warehouse sends it.</h1>
-          <p>Shop code first. Then hold the button and talk.</p>
-          {token && current && (
-            <button className="continue" type="button" onClick={() => setReady(true)}>
-              <strong>Continue</strong>
-              <span>This till is already signed in</span>
-            </button>
+          {panel === "home" && (
+            <>
+              <p>Tell the warehouse what the shop needs. Rice, dal, oil, soap. The warehouse checks it and sends the refill.</p>
+              <GoodsStrip />
+              <div className="choices">
+                <button className="btn-main" type="button" onClick={() => { setPanel("login"); setNotice(""); setDoneNote(""); }}>
+                  <strong>Log in</strong>
+                  <span>Open the till for your shop</span>
+                </button>
+                <button className="btn-line" type="button" onClick={() => { setPanel("signup"); setNotice(""); setDoneNote(""); }}>
+                  <strong>Create a shop</strong>
+                  <span>New customer sign up</span>
+                </button>
+              </div>
+            </>
           )}
-          <form
-            className="code-form"
-            onSubmit={(event) => {
-              event.preventDefault();
-              signIn();
-            }}
-          >
-            <input
-              value={code}
-              onChange={(event) => setCode(event.target.value)}
-              aria-label="Shop code"
-              placeholder="Shop code"
-              autoCapitalize="none"
-              autoCorrect="off"
-            />
-            <button className="hold" type="submit">
-              Open till
-            </button>
-          </form>
+          {panel === "signup" && (
+            <>
+              <p>Create the shop. After the code is verified, you can log in.</p>
+              <SignupPanel
+                onDone={(name) => {
+                  setUsername(name);
+                  setPassword("");
+                  setPanel("login");
+                  setDoneNote("");
+                  setNotice("");
+                }}
+                onCancel={() => {
+                  setPanel("home");
+                  setNotice("");
+                }}
+              />
+            </>
+          )}
+          {panel === "login" && (
+            <>
+              <p>Customer log in. Then hold the button and talk.</p>
+              {doneNote && <p className="ok-note">{doneNote}</p>}
+              <form
+                className="code-form"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  signIn();
+                }}
+              >
+                <input
+                  value={username}
+                  onChange={(event) => setUsername(event.target.value)}
+                  aria-label="Username"
+                  placeholder="Username"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  autoComplete="username"
+                />
+                <input
+                  value={password}
+                  onChange={(event) => setPassword(event.target.value)}
+                  aria-label="Password"
+                  placeholder="Password"
+                  type="password"
+                  autoComplete="current-password"
+                />
+                <button className="hold" type="submit">
+                  Open till
+                </button>
+                <button className="text-link" type="button" onClick={() => { setPanel("home"); setNotice(""); setDoneNote(""); }}>
+                  Back
+                </button>
+              </form>
+            </>
+          )}
           {notice && <p className="notice">{notice}</p>}
         </section>
       </main>
+      </Frame>
     );
   }
 
   return (
+    <Frame>
     <main className="phone">
       <header className="bar">
         <div className="bar-inner">
           <div className="brand">
             <span className="logo">R</span>
-            <strong>{current?.label ?? "Refill"}</strong>
+            <div className="brand-copy">
+              <span>Shop</span>
+              <strong>{shopName || current?.label || "Refill"}{who ? ` · ${who}` : ""}</strong>
+            </div>
           </div>
           <select
             className="pill"
@@ -771,7 +858,6 @@ export function ShopScreen() {
           >
             <option value={1}>Voice: normal</option>
             <option value={1.15}>Voice: fast</option>
-            <option value={1.3}>Voice: faster</option>
           </select>
           <button className="pill" type="button" onClick={signOut}>
             {language === "hi" ? "लॉग आउट" : language === "ta" ? "வெளியேறு" : "Log out"}
@@ -783,28 +869,48 @@ export function ShopScreen() {
         <section className="card speak">
           <h2>{reply}</h2>
           {heard && <p className="heard">{copyFor(language).heard}: {heard}</p>}
+          {takingOrder && phase !== "placed" && (
+            <ChatThread lines={openChat} shopLabel={language === "hi" ? "आप" : language === "ta" ? "நீங்கள்" : "You"} />
+          )}
         </section>
         {notice && <p className="notice">{notice}</p>}
-        {showSlip && card && <Receipt card={card} language={language} />}
-        {messages.length > 0 && (
-          <section className="card chat" aria-label="Conversation">
-            {messages.map((message, index) => (
-              <p className={`bubble ${message.role}`} key={`${message.at}-${index}`}>
-                <span className="who">{message.role === "agent" ? "Warehouse" : "You"}</span>
-                {withEnglish(message.text, message.text_en, message.language)}
-              </p>
-            ))}
-          </section>
+        {history.length > 0 && (
+          <details className="card history">
+            <summary>Earlier orders</summary>
+            <p className="kept">Conversations stay {chatDays} days. The orders stay.</p>
+            <ul>
+              {history.map((order) => (
+                <li key={order.order_code}>
+                  <button
+                    className="order-toggle"
+                    type="button"
+                    aria-expanded={openOrder === order.order_code}
+                    onClick={() => setOpenOrder(openOrder === order.order_code ? null : order.order_code)}
+                  >
+                    <strong>{order.order_code}</strong>
+                    {" · "}
+                    {order.lines.map((item) => `${item.qty} ${item.unit} ${item.product}`).join(", ")}
+                    {" · "}
+                    {inr(order.total)}
+                  </button>
+                  {openOrder === order.order_code && order.chat && order.chat.length > 0 && (
+                    <ChatThread lines={order.chat} shopLabel={language === "hi" ? "आप" : language === "ta" ? "நீங்கள்" : "You"} />
+                  )}
+                </li>
+              ))}
+            </ul>
+          </details>
         )}
-        {phase !== "placed" && live === "off" && (
+        {showSlip && card && <Receipt card={card} language={language} />}
+        {takingOrder && phase !== "placed" && live === "off" && (
           <button className="send" type="button" onClick={() => void startLive()}>
             Talk live, hands free (use earphones)
           </button>
         )}
-        {phase !== "placed" && (
+        {takingOrder && phase !== "placed" && (
           <details className="typed">
             <summary>Type instead</summary>
-            <textarea value={text} onChange={(event) => setText(event.target.value)} aria-label="What to refill" />
+            <textarea value={text} onChange={(event) => setText(event.target.value)} aria-label="What to refill" placeholder="Type the refill, then send" />
             <button className="send" type="button" onClick={sendText} disabled={busy}>
               Send typed line
             </button>
@@ -813,7 +919,7 @@ export function ShopScreen() {
       </div>
       <footer className="dock">
         <div className="dock-inner">
-        {phase === "placed" ? (
+        {!takingOrder || phase === "placed" ? (
           <button className="hold" type="button" onClick={startAnother}>
             {language === "hi" ? "नया ऑर्डर" : language === "ta" ? "புதிய ஆர்டர்" : "New order"}
           </button>
@@ -838,6 +944,7 @@ export function ShopScreen() {
         </div>
       </footer>
     </main>
+    </Frame>
   );
 }
 
@@ -861,7 +968,7 @@ function Receipt({ card, language }: { card: Card; language: string }) {
           : []
       ).map((item) => (
         <div className="item" key={`${item.product}-${item.qty}`}>
-          <span className={`swatch ${item.product}`} aria-hidden="true">{title(item.product).slice(0, 1)}</span>
+          <GoodsPhoto name={item.product} />
           <div className="item-copy">
             <strong>{title(item.product)}</strong>
             <span>
